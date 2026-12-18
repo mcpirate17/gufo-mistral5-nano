@@ -46,6 +46,13 @@
         "linux"
       ],
       "role": "test"
+    },
+    "mistral5_nano_chat_check": {
+      "requires": [
+        "testing",
+        "linux"
+      ],
+      "role": "test"
     }
   },
   "licenses": [

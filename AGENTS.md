@@ -33,5 +33,21 @@ g++ -std=c++17 -I LLAMA/include -I LLAMA/ggml/include tools/tokenizer/llama_tok_
 ./llama_tok_ref MODEL.gguf corpus.txt ref.tsv   # loads the vocabulary only
 ```
 
+`mistral5_nano_chat_check [MODEL.gguf CONVS.json REF.tsv]` (CPU only, same build flag) runs
+the JSON spelling, output parser and tool dialect cases and their fuzz, then compares chat
+renderings with llama.cpp when given a reference:
+
+```sh
+python3 tools/chat/make_conversations.py convs.json [N_RANDOM [SEED]]
+g++ -std=c++17 -O1 -I LLAMA/include -I LLAMA/ggml/include -I LLAMA/common -I LLAMA/vendor \
+  tools/chat/llama_chat_ref.cpp LLAMA/common/jinja/{lexer,parser,runtime,string,value}.cpp \
+  LLAMA/common/{unicode,json}.cpp -L LLAMA/build-cpu/bin -lllama -lggml-base \
+  -Wl,-rpath,LLAMA/build-cpu/bin -o llama_chat_ref
+./llama_chat_ref MODEL.gguf convs.json ref.tsv [TEMPLATE.jinja]   # vocabulary only
+```
+
+Conversations marked `expect_difference` must differ from llama.cpp; the reasons are in
+`src/chat_template.hpp`.
+
 `src/unicode_classes.cpp` is generated from llama.cpp's Unicode tables by
 `tools/tokenizer/gen_unicode_classes.cpp`; regenerate it instead of editing it.

@@ -4,6 +4,8 @@
 gufo_extension_target(
   NAME gufo_mistral5_nano
   SOURCES
+    src/chat_output.cpp
+    src/chat_template.cpp
     src/extension.cpp
     src/model.cpp
     src/probe.cpp
@@ -65,4 +67,18 @@ if(TARGET mistral5_nano_tokenizer_check)
     COMMAND mistral5_nano_tokenizer_check)
   set_tests_properties(mistral5_nano.tokenizer_check PROPERTIES
     LABELS "mistral5_nano;cpu;tokenizer")
+endif()
+
+# Chat check: JSON spelling, output parser and tool dialect cases with a fuzz,
+# plus a comparison with llama.cpp's rendering of the model's chat template
+# when given a model, conversations and a reference (see tools/chat). CPU only.
+gufo_extension_target(
+  NAME mistral5_nano_chat_check
+  SOURCES tests/chat_check.cpp
+  LINK_LIBRARIES gufo_mistral5_nano gufo_ext_runtime gufo_ext_core
+)
+if(TARGET mistral5_nano_chat_check)
+  add_test(NAME mistral5_nano.chat_check COMMAND mistral5_nano_chat_check)
+  set_tests_properties(mistral5_nano.chat_check PROPERTIES
+    LABELS "mistral5_nano;cpu;chat")
 endif()

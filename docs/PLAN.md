@@ -53,10 +53,35 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       special tokens of equal length that overlap are claimed lowest id first, where
       llama.cpp's order is unspecified (no such pair in this vocabulary was looked for).
       Not done: the runner's `Tokenize`/`RenderAndTokenize`/`Decode` wiring, streaming
-      UTF-8 holdback for partial pieces, chat template (M7), bench, session state.
+      UTF-8 holdback for partial pieces, bench, session state.
 - [ ] M5 batched prefill (WMMA GEMM, batched G recurrence, batched MoE). Target 3000 tok/s.
 - [ ] M6 decode tuning (fused GEMV, expert kernels). Target above 45 tok/s.
-- [ ] M7 chat template, tool dialect, reasoning tags, sampling defaults; `gufo serve`.
+- [~] M7 chat template, tool dialect, reasoning tags, sampling defaults; `gufo serve`.
+      Chat rendering done (`src/chat_template.{hpp,cpp}`): a `ChatRequest` straight to ids
+      (system/developer, user, assistant with thoughts and tool calls, tool results, tool
+      list, reasoning effort in `[MODEL_SETTINGS]`). The template in the GGUF is byte-equal
+      to llama.cpp's `mistralai-NemoChonk.jinja`; rendered and tokenized by llama.cpp
+      3ea58b123's own engine (input marking on, vocabulary only) it gives the same ids on
+      6,044 of 6,044 conversations (2.29M tokens). Three further cases differ on purpose:
+      llama.cpp parses control-token text inside the tool list and inside argument names
+      when no argument value is a string, and wraps integers above 2^63; the extension
+      does none of these. Other choices, not in the reference: `developer` renders as
+      system, a final assistant message stays open, `preserve_thinking: false` drops
+      thoughts before the last user turn, effort minimal/low -> low, medium/high -> high,
+      xhigh/max -> max, reasoning off -> low.
+      Output side done as functions (`src/chat_output.{hpp,cpp}`): reasoning tags and
+      markup, `ParseOutput` (reasoning / content / calls, with a partial mode whose results
+      only grow) and `ScanToolCalls` in the host's `ToolDialect` shape, checked on fixed
+      cases and a fuzz over every prefix of 24,000 outputs.
+      Not done: nothing is registered or wired, because there is no runner. The host
+      (API 0.3.113) refuses a tool marker without '<', so `[TOOL_CALLS]` cannot be a
+      dialect marker: the runner has to stream that token under another spelling (the check
+      registers `<[TOOL_CALLS]>` and compiles an argument grammar with it; the call
+      envelope grammar and the host parsers are untested). The parsers read decoded text,
+      so a control token and the same characters written as text look alike until the
+      runner's `Decode` separates them. `json_schema` in `[MODEL_SETTINGS]` is not
+      rendered (llama.cpp never sets it; its content is unknown). Images are rejected.
+      Rendering was not compared with mistral-common. Sampling defaults, `gufo serve`.
 - [ ] M8 indexer + masked attention beyond 2048 tokens; continuation cache adapter.
 - [ ] M9 MTP drafts; vision.
 
