@@ -32,6 +32,13 @@
       "requires": [
         "hip"
       ]
+    },
+    "mistral5_nano_load_check": {
+      "requires": [
+        "testing",
+        "linux"
+      ],
+      "role": "test"
     }
   },
   "licenses": [

@@ -29,7 +29,16 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       46-token prompt all 40 layers track llama.cpp (max relative error 0.3% at layer 0, 1-5%
       by the end, top-1 agreement 97.8%). The gap is llama.cpp's GPU path (8-bit activations
       in its quantized matmul); TODO: rerun the dump on a CPU-only context for a tight bound.
-- [ ] M2 loader: GGUF metadata, tensor table (MXFP4 sizes), upload to device.
+- [~] M2 loader. Done: `src/model.{hpp,cpp}` reads the `nemochonk.*`/tokenizer metadata into
+      `NanoConfig` (per-layer mixer and FFN kind, control token ids; the delta net's update
+      count is derived from `ssm_beta`) and binds all 1075 tensors into `ModelLayout` with
+      shape, type and byte size (MXFP4 = 17 bytes per 32 values), naming the first missing
+      or mis-shaped tensor. `mistral5_nano_load_check` covers a synthetic model and 12
+      broken variants, and on the real file checks the facts above; its tensor count and
+      bytes per type equal the gguf Python reader's (`tools/check/gguf_summary.py`) for
+      both the dense-Q4K and the original BF16 file. Not done: upload to device (moves to
+      M3 with the first kernels), and storage types are not yet restricted per tensor
+      beyond "small vectors are float".
 - [ ] M3 reference forward on GPU, one token at a time, plain kernels; match the oracle
       layer by layer (G layers, A layers without indexer, dense FFN, MoE, streams, head).
 - [ ] M4 runner contract: tokenizer, raw-prompt bench (`gufo bench`), state for one session.

@@ -5,6 +5,7 @@ gufo_extension_target(
   NAME gufo_mistral5_nano
   SOURCES
     src/extension.cpp
+    src/model.cpp
     src/probe.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
@@ -35,3 +36,16 @@ gufo_extension_target(
 
 install(FILES "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"
   DESTINATION share/licenses/gufo/extensions/mistral5_nano)
+
+# Loader check: a synthetic GGUF and its broken variants, plus the real model
+# when MISTRAL5_NANO_MODEL (or the first argument) names one. CPU only.
+gufo_extension_target(
+  NAME mistral5_nano_load_check
+  SOURCES tests/load_check.cpp
+  LINK_LIBRARIES gufo_mistral5_nano gufo_ext_runtime gufo_ext_core
+)
+if(TARGET mistral5_nano_load_check)
+  add_test(NAME mistral5_nano.load_check COMMAND mistral5_nano_load_check)
+  set_tests_properties(mistral5_nano.load_check PROPERTIES
+    LABELS "mistral5_nano;cpu;gguf")
+endif()
