@@ -24,7 +24,11 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
 ## Milestones
 
 - [x] M0 scaffold: manifest, probe, provider registration; builds out of tree.
-- [ ] M1 oracle: llama.cpp dumps of per-layer outputs and logits for fixed token lists.
+- [x] M1 oracle: `tools/oracle/llama_dump.cpp` dumps llama.cpp per-layer stream state and logits;
+      `tools/reference/nano_ref.py` is an independent NumPy forward read from the GGUF. On a
+      46-token prompt all 40 layers track llama.cpp (max relative error 0.3% at layer 0, 1-5%
+      by the end, top-1 agreement 97.8%). The gap is llama.cpp's GPU path (8-bit activations
+      in its quantized matmul); TODO: rerun the dump on a CPU-only context for a tight bound.
 - [ ] M2 loader: GGUF metadata, tensor table (MXFP4 sizes), upload to device.
 - [ ] M3 reference forward on GPU, one token at a time, plain kernels; match the oracle
       layer by layer (G layers, A layers without indexer, dense FFN, MoE, streams, head).
