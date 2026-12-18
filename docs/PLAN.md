@@ -41,7 +41,19 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       beyond "small vectors are float".
 - [ ] M3 reference forward on GPU, one token at a time, plain kernels; match the oracle
       layer by layer (G layers, A layers without indexer, dense FFN, MoE, streams, head).
-- [ ] M4 runner contract: tokenizer, raw-prompt bench (`gufo bench`), state for one session.
+- [~] M4 runner contract: tokenizer, raw-prompt bench (`gufo bench`), state for one session.
+      Tokenizer done (`src/tokenizer.{hpp,cpp}`, `src/unicode_classes.*`): text to ids
+      with control-token parsing, ids to bytes. It follows llama.cpp, not Mistral's own
+      tokenizer: 314,376 reference lines (104,792 strings x 3 flag sets, 10.2M tokens:
+      code, digit runs, white space, mixed scripts, random code points, invalid UTF-8,
+      control-token mixes) match llama.cpp 3ea58b123 exactly, ids and rendered bytes, and
+      the oracle prompt gives the 46 ids in `oracle/p1/tokens.txt`. Known limits: llama.cpp
+      tells letter case apart for ASCII only, so its splits can differ from Mistral's
+      tokenizer on non-ASCII mixed-case words (not measured against mistral-common);
+      special tokens of equal length that overlap are claimed lowest id first, where
+      llama.cpp's order is unspecified (no such pair in this vocabulary was looked for).
+      Not done: the runner's `Tokenize`/`RenderAndTokenize`/`Decode` wiring, streaming
+      UTF-8 holdback for partial pieces, chat template (M7), bench, session state.
 - [ ] M5 batched prefill (WMMA GEMM, batched G recurrence, batched MoE). Target 3000 tok/s.
 - [ ] M6 decode tuning (fused GEMV, expert kernels). Target above 45 tok/s.
 - [ ] M7 chat template, tool dialect, reasoning tags, sampling defaults; `gufo serve`.

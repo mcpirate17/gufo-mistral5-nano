@@ -39,6 +39,13 @@
         "linux"
       ],
       "role": "test"
+    },
+    "mistral5_nano_tokenizer_check": {
+      "requires": [
+        "testing",
+        "linux"
+      ],
+      "role": "test"
     }
   },
   "licenses": [

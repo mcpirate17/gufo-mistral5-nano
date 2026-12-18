@@ -7,6 +7,8 @@ gufo_extension_target(
     src/extension.cpp
     src/model.cpp
     src/probe.cpp
+    src/tokenizer.cpp
+    src/unicode_classes.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
     gufo_ext_core
@@ -48,4 +50,19 @@ if(TARGET mistral5_nano_load_check)
   add_test(NAME mistral5_nano.load_check COMMAND mistral5_nano_load_check)
   set_tests_properties(mistral5_nano.load_check PROPERTIES
     LABELS "mistral5_nano;cpu;gguf")
+endif()
+
+# Tokenizer check: fixed pre-tokenizer and miniature-vocabulary cases, plus a
+# comparison with llama.cpp reference tokenizations when given a model and a
+# reference file (see tools/tokenizer). CPU only.
+gufo_extension_target(
+  NAME mistral5_nano_tokenizer_check
+  SOURCES tests/tokenizer_check.cpp
+  LINK_LIBRARIES gufo_mistral5_nano gufo_ext_runtime gufo_ext_core
+)
+if(TARGET mistral5_nano_tokenizer_check)
+  add_test(NAME mistral5_nano.tokenizer_check
+    COMMAND mistral5_nano_tokenizer_check)
+  set_tests_properties(mistral5_nano.tokenizer_check PROPERTIES
+    LABELS "mistral5_nano;cpu;tokenizer")
 endif()

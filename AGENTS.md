@@ -21,3 +21,17 @@ messages, scope `mistral5-nano`.
 alone with `cmake --build <dir> --target mistral5_nano_load_check`. Without a model it
 runs the synthetic loader cases; with one it also prints the tensor summary that
 `tools/check/gguf_summary.py GGUF_PY_DIR MODEL.gguf` must reproduce.
+
+`mistral5_nano_tokenizer_check [MODEL.gguf REF.tsv]` (CPU only, same build flag) runs fixed
+pre-tokenizer cases, then compares with llama.cpp when given a reference file. To make one,
+with LLAMA a llama.cpp checkout that has a CPU-only `build-cpu` (no GPU backend):
+
+```sh
+python3 tools/tokenizer/make_corpus.py corpus.txt [FILE ...]
+g++ -std=c++17 -I LLAMA/include -I LLAMA/ggml/include tools/tokenizer/llama_tok_ref.cpp \
+  -L LLAMA/build-cpu/bin -lllama -Wl,-rpath,LLAMA/build-cpu/bin -o llama_tok_ref
+./llama_tok_ref MODEL.gguf corpus.txt ref.tsv   # loads the vocabulary only
+```
+
+`src/unicode_classes.cpp` is generated from llama.cpp's Unicode tables by
+`tools/tokenizer/gen_unicode_classes.cpp`; regenerate it instead of editing it.
