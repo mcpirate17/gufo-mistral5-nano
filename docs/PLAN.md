@@ -1,0 +1,42 @@
+# Port plan: Mistral 5 Nano (NemoChonk Nano 95B-A7B) on Gufo
+
+Reference: llama.cpp 3ea58b123 `src/models/nemochonk.cpp`. Gufo base: main c8c2f019
+(ext API 0.3.113). Target: Strix Halo gfx1151.
+
+Baseline to beat (llama.cpp HIP, dense weights requantized to Q4_K, experts MXFP4):
+decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
+
+## Architecture facts
+
+- 40 trunk layers + 1 MTP layer, width 3072, vocab 262144, no RoPE anywhere.
+- 3 static residual streams: per sublayer a read vector, write vector and diagonal mix.
+- Layer mixers: attention (A) at 3, 7, 12, 17, 22, 27, 32, 36 and 40 (MTP); gated delta
+  net (G) elsewhere. A: 16 query heads, 1 KV head, head 256, scale 1/sqrt(256), plus a
+  per-token indexer (4 heads x 128, top-k 2048) that only matters beyond 2048 tokens.
+  G: 24 groups, state 128x128 (values padded 64 -> 128), 3 updates per token (decay on the
+  first, read on the last), conv kernel 4 + SiLU, L2-normalised q and k.
+- FFN: dense ReLU^2 12288 at 0, 1, 38, 39; none at 2, 6, 11, 16, 21, 26, 31, 35; MoE
+  elsewhere (512 experts, top 10, sigmoid gate with score-space bias, weights normalised
+  then x3.16; experts run in a 768 latent: latent_down -> up 4096 -> relu^2 -> down ->
+  RMS norm -> latent_up; one shared full-width expert). relu^2 is relu(16 tanh(x/16))^2.
+- Tokenizer: byte-level BPE, pre-tokenizer `tekken-num3`. Chat: Mistral control tokens.
+
+## Milestones
+
+- [x] M0 scaffold: manifest, probe, provider registration; builds out of tree.
+- [ ] M1 oracle: llama.cpp dumps of per-layer outputs and logits for fixed token lists.
+- [ ] M2 loader: GGUF metadata, tensor table (MXFP4 sizes), upload to device.
+- [ ] M3 reference forward on GPU, one token at a time, plain kernels; match the oracle
+      layer by layer (G layers, A layers without indexer, dense FFN, MoE, streams, head).
+- [ ] M4 runner contract: tokenizer, raw-prompt bench (`gufo bench`), state for one session.
+- [ ] M5 batched prefill (WMMA GEMM, batched G recurrence, batched MoE). Target 3000 tok/s.
+- [ ] M6 decode tuning (fused GEMV, expert kernels). Target above 45 tok/s.
+- [ ] M7 chat template, tool dialect, reasoning tags, sampling defaults; `gufo serve`.
+- [ ] M8 indexer + masked attention beyond 2048 tokens; continuation cache adapter.
+- [ ] M9 MTP drafts; vision.
+
+## Rules
+
+Includes only `<gufo/ext/...>`; links only the public extension targets. Code copied from
+other Gufo extensions keeps its notice. Layered prefill must match unsplit prefill bit
+for bit. Optimisations that work become the default.

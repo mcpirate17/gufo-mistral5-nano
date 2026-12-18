@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "name": "mistral5_nano",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.100",
+  "entry": "mistral5_nano_register",
+  "registration_target": "gufo_mistral5_nano",
+  "depends": [],
+  "platforms": [
+    "linux"
+  ],
+  "providers": [
+    {
+      "id": "mistral5-nano",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:nemochonk"
+      ],
+      "model_ids": [
+        "mistral5-nano"
+      ],
+      "target": "gufo_mistral5_nano_text",
+      "entry": "mistral5_nano_provider_register"
+    }
+  ],
+  "options": [],
+  "targets": {
+    "gufo_mistral5_nano": {
+      "requires": []
+    },
+    "gufo_mistral5_nano_text": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "licenses": [
+    "LICENSE"
+  ]
+}
