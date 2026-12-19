@@ -184,53 +184,57 @@ __global__ void EmbedKernel(const void* q, int cols,
     streams[(t * n_stream + s) * cols + e] = value;
 }
 
-// One pass over a token's streams, one block per token: an optional write
+// One pass over a token's streams in two launches. StreamStepKernel, a block
+// per 256 values of a token, applies an optional write
 //   streams[r] = sum_s mix[r][s] * streams[s] + w[r] * (update + update2)
-// and then up to two reads
-//   out_k = rms_norm(sum_s read_k[s] * streams[s]) * norm_k.
+// and up to two reads
+//   out_k = sum_s read_k[s] * streams[s],
+// leaving each block's sum of squares in `partial` [token][read][block];
+// StreamNormKernel then scales the reads to rms_norm(out_k) * norm_k. One
+// block for the whole token would keep the pass on a single compute unit.
 __global__ void StreamStepKernel(float* streams, const float* mix, const float* w,
                                  const float* update, const float* update2,
-                                 const float* rw0, const float* rn0, float* ro0,
-                                 const float* rw1, const float* rn1, float* ro1,
-                                 float eps, int width, int n_stream) {
+                                 const float* rw0, float* ro0, const float* rw1,
+                                 float* ro1, float* partial, int width,
+                                 int n_stream) {
   __shared__ float acc[2][kWideBlock];
   const int tid = static_cast<int>(threadIdx.x);
-  const std::size_t t = blockIdx.x;
+  const std::size_t t = blockIdx.y;
+  const std::size_t e = blockIdx.x * static_cast<std::size_t>(kWideBlock) + tid;
+  const int blocks = width / kWideBlock;
+  float val[8];
+  for (int s = 0; s < n_stream; ++s)
+    val[s] = streams[(t * n_stream + s) * width + e];
+  if (update != nullptr) {
+    float u = update[t * width + e];
+    if (update2 != nullptr)
+      u += update2[t * width + e];
+    float next[8];
+    for (int r = 0; r < n_stream; ++r) {
+      float value = w[r] * u;
+      for (int s = 0; s < n_stream; ++s)
+        value += mix[r * n_stream + s] * val[s];
+      next[r] = value;
+      streams[(t * n_stream + r) * width + e] = value;
+    }
+    for (int s = 0; s < n_stream; ++s)
+      val[s] = next[s];
+  }
   float squares0 = 0.0F;
   float squares1 = 0.0F;
-  for (int e = tid; e < width; e += kWideBlock) {
-    float val[8];
+  if (ro0 != nullptr) {
+    float value = 0.0F;
     for (int s = 0; s < n_stream; ++s)
-      val[s] = streams[(t * n_stream + s) * width + e];
-    if (update != nullptr) {
-      float u = update[t * width + e];
-      if (update2 != nullptr)
-        u += update2[t * width + e];
-      float next[8];
-      for (int r = 0; r < n_stream; ++r) {
-        float value = w[r] * u;
-        for (int s = 0; s < n_stream; ++s)
-          value += mix[r * n_stream + s] * val[s];
-        next[r] = value;
-        streams[(t * n_stream + r) * width + e] = value;
-      }
-      for (int s = 0; s < n_stream; ++s)
-        val[s] = next[s];
-    }
-    if (ro0 != nullptr) {
-      float value = 0.0F;
-      for (int s = 0; s < n_stream; ++s)
-        value += rw0[s] * val[s];
-      ro0[t * width + e] = value;
-      squares0 += value * value;
-    }
-    if (ro1 != nullptr) {
-      float value = 0.0F;
-      for (int s = 0; s < n_stream; ++s)
-        value += rw1[s] * val[s];
-      ro1[t * width + e] = value;
-      squares1 += value * value;
-    }
+      value += rw0[s] * val[s];
+    ro0[t * width + e] = value;
+    squares0 = value * value;
+  }
+  if (ro1 != nullptr) {
+    float value = 0.0F;
+    for (int s = 0; s < n_stream; ++s)
+      value += rw1[s] * val[s];
+    ro1[t * width + e] = value;
+    squares1 = value * value;
   }
   acc[0][tid] = squares0;
   acc[1][tid] = squares1;
@@ -242,15 +246,32 @@ __global__ void StreamStepKernel(float* streams, const float* mix, const float* 
     }
   }
   __syncthreads();
+  if (tid == 0) {
+    partial[(t * 2 + 0) * blocks + blockIdx.x] = acc[0][0];
+    partial[(t * 2 + 1) * blocks + blockIdx.x] = acc[1][0];
+  }
+}
+
+__global__ void StreamNormKernel(const float* partial, const float* rn0,
+                                 float* ro0, const float* rn1, float* ro1,
+                                 float eps, int width) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const std::size_t t = blockIdx.y;
+  const std::size_t e = blockIdx.x * static_cast<std::size_t>(kWideBlock) + tid;
+  const int blocks = width / kWideBlock;
+  float total0 = 0.0F;
+  float total1 = 0.0F;
+  for (int b = 0; b < blocks; ++b) {
+    total0 += partial[(t * 2 + 0) * blocks + b];
+    total1 += partial[(t * 2 + 1) * blocks + b];
+  }
   if (ro0 != nullptr) {
-    const float scale = 1.0F / sqrtf(acc[0][0] / static_cast<float>(width) + eps);
-    for (int e = tid; e < width; e += kWideBlock)
-      ro0[t * width + e] *= scale * rn0[e];
+    ro0[t * width + e] *=
+        1.0F / sqrtf(total0 / static_cast<float>(width) + eps) * rn0[e];
   }
   if (ro1 != nullptr) {
-    const float scale = 1.0F / sqrtf(acc[1][0] / static_cast<float>(width) + eps);
-    for (int e = tid; e < width; e += kWideBlock)
-      ro1[t * width + e] *= scale * rn1[e];
+    ro1[t * width + e] *=
+        1.0F / sqrtf(total1 / static_cast<float>(width) + eps) * rn1[e];
   }
 }
 
@@ -715,15 +736,24 @@ __device__ inline std::uint32_t ScoreKey(float value) {
 }
 
 // The `window` best-scored keys of each token that sees more than that, as
-// ascending key indices; equal scores go to the lower index. One block per
-// token: a three-digit radix select finds the score of rank `window`, then the
-// keys above it and the first equal ones are written in order.
+// ascending key indices; equal scores go to the lower index. One block of
+// kSelectBlock threads per token: a three-digit radix select finds the score
+// of rank `window`, then the keys above it and the first equal ones are
+// written in order. Nothing here runs longer than a few hundred steps on one
+// thread: the bins are searched by groups of eight, the segment offsets by
+// groups of 32.
+constexpr int kSelectBlock = 1024;
 __global__ void IndexSelectKernel(const float* scores, int score_stride, int* sel,
                                   int past, int first_token, int window) {
   constexpr int kBins = 2048;
+  constexpr int kGroup = 8;
+  constexpr int kGroups = kBins / kGroup;
   __shared__ int hist[kBins];
-  __shared__ int seg_gt[kWideBlock];
-  __shared__ int seg_eq[kWideBlock];
+  __shared__ int part[kGroups];
+  __shared__ int seg_gt[kSelectBlock];
+  __shared__ int seg_eq[kSelectBlock];
+  __shared__ int wave_gt[kSelectBlock / 32];
+  __shared__ int wave_eq[kSelectBlock / 32];
   __shared__ std::uint32_t s_prefix;
   __shared__ int s_need;
   const int tid = static_cast<int>(threadIdx.x);
@@ -740,23 +770,38 @@ __global__ void IndexSelectKernel(const float* scores, int score_stride, int* se
   const int shifts[3] = {21, 10, 0};
   const int widths[3] = {11, 11, 10};
   for (int pass = 0; pass < 3; ++pass) {
-    for (int b = tid; b < kBins; b += kWideBlock)
+    for (int b = tid; b < kBins; b += kSelectBlock)
       hist[b] = 0;
     __syncthreads();
     const std::uint32_t prefix = s_prefix;
     const int shift = shifts[pass];
     const int upper = shift + widths[pass];
     const std::uint32_t mask = (1U << widths[pass]) - 1U;
-    for (int j = tid; j < n; j += kWideBlock) {
+    for (int j = tid; j < n; j += kSelectBlock) {
       const std::uint32_t key = ScoreKey(row[j]);
       if (upper >= 32 || (key >> upper) == prefix)
         atomicAdd(&hist[(key >> shift) & mask], 1);
     }
     __syncthreads();
+    if (tid < kGroups) {
+      int sum = 0;
+      for (int i = 0; i < kGroup; ++i)
+        sum += hist[tid * kGroup + i];
+      part[tid] = sum;
+    }
+    __syncthreads();
     if (tid == 0) {
+      // The highest bin whose count, added to those above it, reaches `need`
+      // (bin 0 when none does): first its group, then the bin.
       int need = s_need;
-      int bin = static_cast<int>(mask);
-      for (; bin > 0; --bin) {
+      int group = kGroups - 1;
+      for (; group > 0; --group) {
+        if (part[group] >= need)
+          break;
+        need -= part[group];
+      }
+      int bin = group * kGroup + kGroup - 1;
+      for (; bin > group * kGroup; --bin) {
         if (hist[bin] >= need)
           break;
         need -= hist[bin];
@@ -768,8 +813,8 @@ __global__ void IndexSelectKernel(const float* scores, int score_stride, int* se
   }
   const std::uint32_t threshold = s_prefix;
   const int need_eq = s_need;
-  const int seg = (n + kWideBlock - 1) / kWideBlock;
-  const int begin = tid * seg;
+  const int seg = (n + kSelectBlock - 1) / kSelectBlock;
+  const int begin = tid * seg < n ? tid * seg : n;
   const int end = begin + seg < n ? begin + seg : n;
   int gt = 0;
   int eq = 0;
@@ -781,10 +826,13 @@ __global__ void IndexSelectKernel(const float* scores, int score_stride, int* se
   seg_gt[tid] = gt;
   seg_eq[tid] = eq;
   __syncthreads();
-  if (tid == 0) {
+  // Exclusive prefix sums over the segments: within each group of 32, then
+  // over the groups.
+  const int wave = tid >> 5;
+  if ((tid & 31) == 0) {
     int sum_gt = 0;
     int sum_eq = 0;
-    for (int i = 0; i < kWideBlock; ++i) {
+    for (int i = tid; i < tid + 32; ++i) {
       const int g = seg_gt[i];
       const int e = seg_eq[i];
       seg_gt[i] = sum_gt;
@@ -792,10 +840,25 @@ __global__ void IndexSelectKernel(const float* scores, int score_stride, int* se
       sum_gt += g;
       sum_eq += e;
     }
+    wave_gt[wave] = sum_gt;
+    wave_eq[wave] = sum_eq;
   }
   __syncthreads();
-  int rank = seg_eq[tid];
-  int at = seg_gt[tid] + (rank < need_eq ? rank : need_eq);
+  if (tid == 0) {
+    int sum_gt = 0;
+    int sum_eq = 0;
+    for (int i = 0; i < kSelectBlock / 32; ++i) {
+      const int g = wave_gt[i];
+      const int e = wave_eq[i];
+      wave_gt[i] = sum_gt;
+      wave_eq[i] = sum_eq;
+      sum_gt += g;
+      sum_eq += e;
+    }
+  }
+  __syncthreads();
+  int rank = seg_eq[tid] + wave_eq[wave];
+  int at = seg_gt[tid] + wave_gt[wave] + (rank < need_eq ? rank : need_eq);
   int* out = sel + static_cast<std::size_t>(t) * window;
   for (int j = begin; j < end; ++j) {
     const std::uint32_t key = ScoreKey(row[j]);
@@ -810,36 +873,29 @@ __global__ void IndexSelectKernel(const float* scores, int score_stride, int* se
 }
 
 // Sigmoid routing with a score-space bias: the top `used` experts by
-// probability + bias, weighted by their normalized probability. One block per
-// token, one thread per expert.
+// probability + bias, in that order, and their probabilities; equal scores go
+// to the lower expert. A block ranks kRouteBlock experts of a token against
+// all of them, so the comparisons spread over the device. ExpertCombineKernel
+// turns the probabilities into weights.
+constexpr int kRouteBlock = 64;
 __global__ void RouteKernel(const float* logits, const float* bias, int* ids,
-                            float* weights, int experts, int used, float scale,
-                            int normalize) {
+                            float* chosen, int experts, int used) {
   __shared__ float select[1024];
-  __shared__ float chosen[32];
   const int tid = static_cast<int>(threadIdx.x);
-  const std::size_t t = blockIdx.x;
-  const float p = Sigmoid(logits[t * experts + tid]);
-  const float mine = p + bias[tid];
-  select[tid] = mine;
+  const std::size_t t = blockIdx.y;
+  for (int j = tid; j < experts; j += kRouteBlock)
+    select[j] = Sigmoid(logits[t * experts + j]) + bias[j];
   __syncthreads();
+  const int me = static_cast<int>(blockIdx.x) * kRouteBlock + tid;
+  const float mine = select[me];
   int rank = 0;
   for (int j = 0; j < experts; ++j) {
     const float other = select[j];
-    rank += (other > mine || (other == mine && j < tid)) ? 1 : 0;
+    rank += (other > mine || (other == mine && j < me)) ? 1 : 0;
   }
   if (rank < used) {
-    ids[t * used + rank] = tid;
-    chosen[rank] = p;
-  }
-  __syncthreads();
-  if (tid < used) {
-    float total = 0.0F;
-    for (int j = 0; j < used; ++j)
-      total += chosen[j];
-    const float denom = total > 6.103515625e-5F ? total : 6.103515625e-5F;
-    weights[t * used + tid] =
-        normalize != 0 ? chosen[tid] / denom * scale : chosen[tid] * scale;
+    ids[t * used + rank] = me;
+    chosen[t * used + rank] = Sigmoid(logits[t * experts + me]);
   }
 }
 
@@ -1099,17 +1155,29 @@ __global__ void ExpertWmmaKernel(const std::uint8_t* nib, const std::uint8_t* ex
 
 // out[t] = rms_norm(sum_k weight(t, k) * partial[t][k]) * norm; one block per
 // token.
-__global__ void ExpertCombineKernel(const float* partial, const float* weights,
+__global__ void ExpertCombineKernel(const float* partial, const float* chosen,
                                     const float* norm, float eps, float* out,
-                                    int used, int rows) {
+                                    int used, int rows, float weight_scale,
+                                    int normalize) {
   __shared__ float acc[kWideBlock];
   const int tid = static_cast<int>(threadIdx.x);
   const std::size_t t = blockIdx.x;
+  // The experts' weights: their probabilities, normalized when the model
+  // says so, times its scale.
+  float weights[32];
+  float total = 0.0F;
+  for (int j = 0; j < used; ++j)
+    total += chosen[t * used + j];
+  const float denom = total > 6.103515625e-5F ? total : 6.103515625e-5F;
+  for (int j = 0; j < used; ++j) {
+    const float p = chosen[t * used + j];
+    weights[j] = normalize != 0 ? p / denom * weight_scale : p * weight_scale;
+  }
   float squares = 0.0F;
   for (int row = tid; row < rows; row += kWideBlock) {
     float value = 0.0F;
     for (int k = 0; k < used; ++k)
-      value += weights[t * used + k] * partial[(t * used + k) * rows + row];
+      value += weights[k] * partial[(t * used + k) * rows + row];
     out[t * rows + row] = value;
     squares += value * value;
   }
@@ -1240,14 +1308,14 @@ Engine::Session::~Session() = default;
 // and charges the time since the previous mark to one stage.
 enum Stage : int {
   kStStream, kStGdnProj, kStGdnConv, kStGdnAB, kStGdnStep, kStGdnGate, kStGdnOut,
-  kStAttnProj, kStIndexer, kStAttnScore, kStAttnSoft, kStAttnMix, kStDense, kStRoute,
+  kStAttnProj, kStIndexQ, kStIndexScore, kStIndexer, kStAttnScore, kStAttnSoft, kStAttnMix, kStDense, kStRoute,
   kStLatentDown, kStLatentUp, kStExpGroup, kStExpUp, kStExpQuant, kStExpDown,
   kStExpCombine, kStShared, kStLogits, kStHost, kStCount
 };
 const char* const kStageNames[kStCount] = {
     "stream read/write", "gdn projections", "gdn conv+norm", "gdn alpha/beta",
     "gdn recurrence", "gdn gate+norm", "gdn output", "attention projections",
-    "indexer", "attention scores", "attention softmax", "attention mix", "dense ffn",
+    "indexer query", "indexer scores", "indexer select", "attention scores", "attention softmax", "attention mix", "dense ffn",
     "moe router", "moe latent down", "moe latent up", "moe group slots",
     "moe experts up", "moe quantize", "moe experts down (float: both)", "moe combine",
     "moe shared expert", "logits", "host copies"};
@@ -1317,6 +1385,8 @@ struct Engine::Impl {
   std::uint32_t* tokens{nullptr};
   float* stream{nullptr};
   float* cur{nullptr};
+  // Sums of squares per block of the stream reads: [token][read][block].
+  float* stream_part{nullptr};
   float* routed{nullptr};
   float* update{nullptr};
   float* update2{nullptr};
@@ -1337,7 +1407,7 @@ struct Engine::Impl {
   int* idx_sel{nullptr};       // [chunk][window]
   float* route_logits{nullptr};
   int* route_ids{nullptr};
-  float* route_weights{nullptr};
+  float* route_weights{nullptr};  // the chosen experts' probabilities
   float* latent_in{nullptr};
   float* latent_out{nullptr};
   float* expert_h{nullptr};
@@ -1346,6 +1416,8 @@ struct Engine::Impl {
   static constexpr int kBatchPad = 16;
   bool batched{false};
   int bpad{0};
+  // The stream the forward pass launches on; null is the default stream.
+  hipStream_t queue{nullptr};
   void* q8buf{nullptr};
   float* kv_tmp{nullptr};
   std::int8_t* eq8{nullptr};  // expert activations, 8-bit
@@ -1609,9 +1681,10 @@ struct Engine::Impl {
     if (idx_dim > kWideBlock || idx_dim % 32 != 0 || idx_heads > 16)
       throw std::runtime_error("indexer dimensions are outside the engine's kernels");
     if (streams > 8 || key != 128 || value != 64 || head_width != kWideBlock ||
-        c.value_length != c.key_length || heads > 16 || experts > 1024 || used > 32 ||
+        c.value_length != c.key_length || heads > 16 || experts > 1024 ||
+        experts % kRouteBlock != 0 || used > 32 ||
         c.router_bias_space != "score" || c.expert_gating_func != 2 ||
-        latent % 32 != 0 || width % 32 != 0) {
+        latent % 32 != 0 || width % kWideBlock != 0) {
       throw std::runtime_error("model dimensions are outside the engine's kernels");
     }
 
@@ -1715,6 +1788,7 @@ struct Engine::Impl {
     tokens = Alloc<std::uint32_t>(chunk);
     stream = Alloc<float>(chunk * streams * width);
     cur = Alloc<float>(chunk * width);
+    stream_part = Alloc<float>(chunk * 2 * static_cast<std::size_t>(width / kWideBlock));
     routed = Alloc<float>(chunk * width);
     update = Alloc<float>(chunk * width);
     update2 = Alloc<float>(chunk * width);
@@ -1775,7 +1849,7 @@ struct Engine::Impl {
             x + static_cast<std::size_t>(t) * xstride,
             y + static_cast<std::size_t>(t) * ystride,
             static_cast<std::size_t>(m.rows), static_cast<std::size_t>(m.cols),
-            nullptr);
+            queue);
       }
       return;
     }
@@ -1787,7 +1861,7 @@ struct Engine::Impl {
     const dim3 grid(row_blocks,
                     Blocks(static_cast<std::size_t>(n_tokens), static_cast<unsigned>(group)));
 #define NANO_GEMM(FMT, NT)                                                   \
-  GemmKernel<FMT, NT><<<grid, block>>>(m.q, m.rows, m.cols, x, xstride, y, \
+  GemmKernel<FMT, NT><<<grid, block, 0, queue>>>(m.q, m.rows, m.cols, x, xstride, y, \
                                        ystride, n_tokens)
 #define NANO_GEMM_FMT(FMT)   \
   if (group == 1) {          \
@@ -1829,23 +1903,30 @@ struct Engine::Impl {
         ro1 = routed;
       }
     }
-    hipLaunchKernelGGL(StreamStepKernel, dim3(static_cast<unsigned>(n_tokens)),
-                       dim3(kWideBlock), 0, nullptr, stream, mix, w, upd, upd2,
-                       rw0, rn0, cur, rw1, rn1, ro1, config.rms_norm_epsilon,
-                       width, streams);
+    const dim3 grid(static_cast<unsigned>(width / kWideBlock),
+                    static_cast<unsigned>(n_tokens));
+    hipLaunchKernelGGL(StreamStepKernel, grid, dim3(kWideBlock), 0, queue, stream,
+                       mix, w, upd, upd2, rw0, cur, rw1, ro1, stream_part, width,
+                       streams);
+    hipLaunchKernelGGL(StreamNormKernel, grid, dim3(kWideBlock), 0, queue,
+                       stream_part, rn0, cur, rn1, ro1, config.rms_norm_epsilon,
+                       width);
   }
 
   // The write of the mixer's update and the read of the feed-forward input.
   void StreamMid(const LayerWeights& l, int n_tokens) const {
-    hipLaunchKernelGGL(StreamStepKernel, dim3(static_cast<unsigned>(n_tokens)),
-                       dim3(kWideBlock), 0, nullptr, stream, l.attn_mix,
-                       l.attn_write, update, nullptr, l.ffn_read, l.ffn_norm, cur,
-                       nullptr, nullptr, nullptr, config.rms_norm_epsilon, width,
-                       streams);
+    const dim3 grid(static_cast<unsigned>(width / kWideBlock),
+                    static_cast<unsigned>(n_tokens));
+    hipLaunchKernelGGL(StreamStepKernel, grid, dim3(kWideBlock), 0, queue, stream,
+                       l.attn_mix, l.attn_write, update, nullptr, l.ffn_read, cur,
+                       nullptr, nullptr, stream_part, width, streams);
+    hipLaunchKernelGGL(StreamNormKernel, grid, dim3(kWideBlock), 0, queue,
+                       stream_part, l.ffn_norm, cur, nullptr, nullptr,
+                       config.rms_norm_epsilon, width);
   }
 
   void ReluSquare(float* x, std::size_t n) const {
-    hipLaunchKernelGGL(ReluSqrKernel, dim3(Blocks(n, 256)), dim3(256), 0, nullptr,
+    hipLaunchKernelGGL(ReluSqrKernel, dim3(Blocks(n, 256)), dim3(256), 0, queue,
                        x, n);
   }
 
@@ -1855,7 +1936,7 @@ struct Engine::Impl {
   void Quantize(const float* x, int cols) const {
     ::gufo::hip::LaunchQuantizeActivationQ8_1FromFp32(
         x, q8buf, static_cast<std::size_t>(bpad), static_cast<std::size_t>(cols),
-        nullptr);
+        queue);
   }
 
   // y[t] = m . x[t] with x [.][cols] and y [.][rows]. On the batched path
@@ -1871,7 +1952,7 @@ struct Engine::Impl {
     ::gufo::hip::LaunchBatchedQuantGEMMPreQuantized(
         static_cast<::gufo::core::GgmlType>(m.gtype), m.q, q8buf, y,
         static_cast<std::size_t>(bpad), static_cast<std::size_t>(m.rows),
-        static_cast<std::size_t>(m.cols), nullptr);
+        static_cast<std::size_t>(m.cols), queue);
   }
 
   void DeltaNet(const LayerWeights& l, Session::State& st, int il,
@@ -1889,21 +1970,21 @@ struct Engine::Impl {
     if (fused) {
       hipLaunchKernelGGL(DeltaFrontKernel,
                          dim3(static_cast<unsigned>(channels / 128)), dim3(128), 0,
-                         nullptr, st.history[il], wide_a, l.conv, wide_b, channels,
+                         queue, st.history[il], wide_a, l.conv, wide_b, channels,
                          taps, vectors, 1e-6F);
     } else {
-      hipLaunchKernelGGL(ConvKernel, dim3(Blocks(n, 256)), dim3(256), 0, nullptr,
+      hipLaunchKernelGGL(ConvKernel, dim3(Blocks(n, 256)), dim3(256), 0, queue,
                          st.history[il], wide_a, stride, l.conv, wide_b, channels,
                          taps, n_tokens);
       const std::size_t hist = static_cast<std::size_t>(taps - 1) * channels;
       hipLaunchKernelGGL(ConvHistoryKernel, dim3(Blocks(hist, 256)), dim3(256), 0,
-                         nullptr, st.history[il], wide_a, stride, history_next,
+                         queue, st.history[il], wide_a, stride, history_next,
                          channels, taps, n_tokens);
       NANO_HIP(hipMemcpyAsync(st.history[il], history_next, hist * sizeof(float),
-                              hipMemcpyDeviceToDevice, nullptr));
+                              hipMemcpyDeviceToDevice, queue));
       hipLaunchKernelGGL(L2NormKernel,
                          dim3(static_cast<unsigned>(n_tokens * vectors)), dim3(128),
-                         0, nullptr, wide_b, channels, vectors, key, 1e-6F);
+                         0, queue, wide_b, channels, vectors, key, 1e-6F);
     }
     prof.Mark(kStGdnConv);
     // `cur` is still the input quantized last on the batched path.
@@ -1911,21 +1992,21 @@ struct Engine::Impl {
     prof.Mark(kStGdnAB);
     const dim3 step_grid(Blocks(static_cast<std::size_t>(groups) * value * 4, 256));
     if (fused) {
-      DeltaStepKernel<true><<<step_grid, dim3(256)>>>(
+      DeltaStepKernel<true><<<step_grid, dim3(256), 0, queue>>>(
           wide_b, beta, beta + static_cast<std::size_t>(updates) * groups,
           gate_stride, l.ssm_dt, l.ssm_a, st.delta[il], delta_out, n_tokens,
           channels, groups, value, updates, wide_a + channels, l.ssm_norm,
           config.rms_norm_epsilon);
       prof.Mark(kStGdnStep);
     } else {
-      DeltaStepKernel<false><<<step_grid, dim3(256)>>>(
+      DeltaStepKernel<false><<<step_grid, dim3(256), 0, queue>>>(
           wide_b, beta, beta + static_cast<std::size_t>(updates) * groups,
           gate_stride, l.ssm_dt, l.ssm_a, st.delta[il], delta_out, n_tokens,
           channels, groups, value, updates, nullptr, nullptr, 0.0F);
       prof.Mark(kStGdnStep);
       hipLaunchKernelGGL(DeltaGateKernel,
                          dim3(static_cast<unsigned>(n_tokens * groups)), dim3(64), 0,
-                         nullptr, delta_out, wide_a + channels, stride, l.ssm_norm,
+                         queue, delta_out, wide_a + channels, stride, l.ssm_norm,
                          config.rms_norm_epsilon, groups, value);
     }
     prof.Mark(kStGdnGate);
@@ -1944,12 +2025,12 @@ struct Engine::Impl {
       const std::size_t bytes =
           static_cast<std::size_t>(n_tokens) * head_width * sizeof(float);
       Mul(l.wk, cur, kv_tmp, n_tokens, false);
-      NANO_HIP(hipMemcpyAsync(keys, kv_tmp, bytes, hipMemcpyDeviceToDevice, nullptr));
+      NANO_HIP(hipMemcpyAsync(keys, kv_tmp, bytes, hipMemcpyDeviceToDevice, queue));
       Mul(l.wv, cur, kv_tmp + static_cast<std::size_t>(bpad) * head_width, n_tokens,
           false);
       NANO_HIP(hipMemcpyAsync(values,
                               kv_tmp + static_cast<std::size_t>(bpad) * head_width,
-                              bytes, hipMemcpyDeviceToDevice, nullptr));
+                              bytes, hipMemcpyDeviceToDevice, queue));
     } else {
       Mul(l.wk, cur, keys, n_tokens, false);
       Mul(l.wv, cur, values, n_tokens, false);
@@ -1958,7 +2039,7 @@ struct Engine::Impl {
     // the input quantized last on the batched path.
     Mul(l.idx_k, cur, idx_tmp, n_tokens, false);
     hipLaunchKernelGGL(LayerNormKernel, dim3(static_cast<unsigned>(n_tokens)),
-                       dim3(kWideBlock), 0, nullptr, idx_tmp, idx_dim,
+                       dim3(kWideBlock), 0, queue, idx_tmp, idx_dim,
                        st.index[il] + static_cast<std::size_t>(past) * idx_dim,
                        idx_dim, l.idx_kn_w, l.idx_kn_b, idx_dim,
                        config.layer_norm_epsilon);
@@ -1970,9 +2051,10 @@ struct Engine::Impl {
       const int qw = idx_dim * idx_heads;
       Gemm(l.idx_proj, cur, width, idx_w, idx_heads, n_tokens);
       hipLaunchKernelGGL(LayerNormKernel, dim3(static_cast<unsigned>(n_tokens)),
-                         dim3(kWideBlock), 0, nullptr, cur, width, wide_a, width,
+                         dim3(kWideBlock), 0, queue, cur, width, wide_a, width,
                          l.idx_qn_w, l.idx_qn_b, width, config.layer_norm_epsilon);
       Mul(l.idx_q, wide_a, idx_tmp, n_tokens, true);
+      prof.Mark(kStIndexQ);
       const int stride = static_cast<int>(options.max_context);
       const float idx_scale = 1.0F / std::sqrt(static_cast<float>(qw));
       if (batched) {
@@ -1980,13 +2062,13 @@ struct Engine::Impl {
             (options.chunk_tokens + kBatchPad - 1) / kBatchPad * kBatchPad);
         hipLaunchKernelGGL(TransposeKernel,
                            dim3(Blocks(static_cast<std::size_t>(n_tokens) * qw, 256)),
-                           dim3(256), 0, nullptr, idx_tmp, qw, idx_qt, q_stride, qw,
+                           dim3(256), 0, queue, idx_tmp, qw, idx_qt, q_stride, qw,
                            n_tokens);
         hipLaunchKernelGGL(
             IndexScoreKernel,
             dim3(Blocks(static_cast<std::size_t>(past + n_tokens), 8),
                  Blocks(static_cast<std::size_t>(n_tokens - first_indexed), 32)),
-            dim3(256), 0, nullptr, idx_qt, q_stride, st.index[il], idx_w,
+            dim3(256), 0, queue, idx_qt, q_stride, st.index[il], idx_w,
             idx_scores, stride, past, n_tokens, first_indexed, idx_heads, idx_dim,
             idx_scale);
       } else {
@@ -1994,12 +2076,13 @@ struct Engine::Impl {
             IndexScoreWaveKernel,
             dim3(Blocks(static_cast<std::size_t>(past + n_tokens), 8),
                  static_cast<unsigned>(n_tokens - first_indexed)),
-            dim3(256), 0, nullptr, idx_tmp, st.index[il], idx_w, idx_scores,
+            dim3(256), 0, queue, idx_tmp, st.index[il], idx_w, idx_scores,
             stride, past, first_indexed, idx_heads, idx_dim, idx_scale);
       }
+      prof.Mark(kStIndexScore);
       hipLaunchKernelGGL(IndexSelectKernel,
                          dim3(static_cast<unsigned>(n_tokens - first_indexed)),
-                         dim3(kWideBlock), 0, nullptr, idx_scores, stride, idx_sel,
+                         dim3(kSelectBlock), 0, queue, idx_scores, stride, idx_sel,
                          past, first_indexed, window);
       sel = idx_sel;
       prof.Mark(kStIndexer);
@@ -2010,13 +2093,13 @@ struct Engine::Impl {
                        dim3(Blocks(static_cast<std::size_t>(
                                        std::min(past + n_tokens, window)), 8),
                             static_cast<unsigned>(n_tokens)),
-                       dim3(256), 0, nullptr, attn_q, st.keys[il], scores, stride,
+                       dim3(256), 0, queue, attn_q, st.keys[il], scores, stride,
                        past, heads, scale, sel, window);
     prof.Mark(kStAttnScore);
     hipLaunchKernelGGL(AttnSoftmaxKernel,
                        dim3(static_cast<unsigned>(heads),
                             static_cast<unsigned>(n_tokens)),
-                       dim3(kWideBlock), 0, nullptr, scores, stride, attn_tot, past,
+                       dim3(kWideBlock), 0, queue, scores, stride, attn_tot, past,
                        heads, window);
     prof.Mark(kStAttnSoft);
     if (n_tokens == 1) {
@@ -2024,15 +2107,15 @@ struct Engine::Impl {
       const int n = std::min(past + 1, window);
       const int tiles = (n + 31) / 32;
       hipLaunchKernelGGL(AttnMixTileKernel, dim3(static_cast<unsigned>(tiles)),
-                         dim3(kWideBlock), 0, nullptr, scores, stride,
+                         dim3(kWideBlock), 0, queue, scores, stride,
                          st.values[il], attn_part, n, heads,
                          past + 1 > window ? sel : nullptr);
       hipLaunchKernelGGL(AttnMixSumKernel, dim3(static_cast<unsigned>(heads)),
-                         dim3(kWideBlock), 0, nullptr, attn_part, attn_tot,
+                         dim3(kWideBlock), 0, queue, attn_part, attn_tot,
                          attn_out, tiles, heads);
     } else {
       hipLaunchKernelGGL(AttnMixKernel, dim3(static_cast<unsigned>(n_tokens)),
-                         dim3(kWideBlock), 0, nullptr, scores, stride, attn_tot,
+                         dim3(kWideBlock), 0, queue, scores, stride, attn_tot,
                          st.values[il], attn_out, past, heads, sel, window);
     }
     prof.Mark(kStAttnMix);
@@ -2085,11 +2168,11 @@ struct Engine::Impl {
 
   void Moe(const LayerWeights& l, int n_tokens) const {
     Gemm(l.gate_inp, routed, width, route_logits, experts, n_tokens);
-    hipLaunchKernelGGL(RouteKernel, dim3(static_cast<unsigned>(n_tokens)),
-                       dim3(static_cast<unsigned>(experts)), 0, nullptr,
-                       route_logits, l.probs_bias, route_ids, route_weights,
-                       experts, used, config.expert_weights_scale,
-                       config.expert_weights_norm ? 1 : 0);
+    hipLaunchKernelGGL(RouteKernel,
+                       dim3(static_cast<unsigned>(experts / kRouteBlock),
+                            static_cast<unsigned>(n_tokens)),
+                       dim3(kRouteBlock), 0, queue, route_logits, l.probs_bias,
+                       route_ids, route_weights, experts, used);
     prof.Mark(kStRoute);
     Mul(l.latent_down, routed, latent_in, n_tokens, true);
     prof.Mark(kStLatentDown);
@@ -2100,33 +2183,34 @@ struct Engine::Impl {
       const std::size_t slots = static_cast<std::size_t>(n_tokens) * used;
       const std::size_t in_blocks = static_cast<std::size_t>(n_tokens) * (latent / 32);
       hipLaunchKernelGGL(QuantRowsKernel, dim3(Blocks(in_blocks, 8)), dim3(256), 0,
-                         nullptr, latent_in, eq8, eqd, in_blocks);
-      ExpertWmmaKernel<true><<<dim3(Blocks(hidden, 256), items), dim3(256)>>>(
+                         queue, latent_in, eq8, eqd, in_blocks);
+      ExpertWmmaKernel<true><<<dim3(Blocks(hidden, 256), items), dim3(256), 0, queue>>>(
           l.up_exps.nib, l.up_exps.ex, item_expert, item_tiles, item_slots, eq8,
           eqd, expert_h, used, hidden, latent, l.up_exps.stride);
       prof.Mark(kStExpUp);
       const std::size_t h_blocks = slots * (hidden / 32);
       hipLaunchKernelGGL(QuantRowsKernel, dim3(Blocks(h_blocks, 8)), dim3(256), 0,
-                         nullptr, expert_h, eq8, eqd, h_blocks);
+                         queue, expert_h, eq8, eqd, h_blocks);
       prof.Mark(kStExpQuant);
-      ExpertWmmaKernel<false><<<dim3(Blocks(latent, 256), items), dim3(256)>>>(
+      ExpertWmmaKernel<false><<<dim3(Blocks(latent, 256), items), dim3(256), 0, queue>>>(
           l.down_exps.nib, l.down_exps.ex, item_expert, item_tiles, item_slots, eq8,
           eqd, expert_part, used, latent, hidden, l.down_exps.stride);
       prof.Mark(kStExpDown);
     } else {
       const auto slots = static_cast<unsigned>(n_tokens * used);
-      ExpertKernel<1, true><<<dim3(Blocks(hidden, 32), slots), dim3(256)>>>(
+      ExpertKernel<1, true><<<dim3(Blocks(hidden, 32), slots), dim3(256), 0, queue>>>(
           l.up_exps.nib, l.up_exps.ex, route_ids, slot_identity, latent_in,
           expert_h, used, hidden, latent, l.up_exps.stride);
-      ExpertKernel<1, false><<<dim3(Blocks(latent, 8), slots), dim3(256)>>>(
+      ExpertKernel<1, false><<<dim3(Blocks(latent, 8), slots), dim3(256), 0, queue>>>(
           l.down_exps.nib, l.down_exps.ex, route_ids, slot_identity, expert_h,
           expert_part, used, latent, hidden, l.down_exps.stride);
       prof.Mark(kStExpDown);
     }
     hipLaunchKernelGGL(ExpertCombineKernel, dim3(static_cast<unsigned>(n_tokens)),
-                       dim3(kWideBlock), 0, nullptr, expert_part, route_weights,
+                       dim3(kWideBlock), 0, queue, expert_part, route_weights,
                        l.routed_norm, config.rms_norm_epsilon, latent_out, used,
-                       latent);
+                       latent, config.expert_weights_scale,
+                       config.expert_weights_norm ? 1 : 0);
     prof.Mark(kStExpCombine);
     Mul(l.latent_up, latent_out, update, n_tokens, true);
     prof.Mark(kStLatentUp);
@@ -2149,18 +2233,19 @@ struct Engine::Impl {
     NANO_HIP(hipMemcpy(tokens, host_tokens, n_tokens * sizeof(std::uint32_t),
                        hipMemcpyHostToDevice));
     const std::size_t n = static_cast<std::size_t>(n_tokens) * width;
+    const auto body = [&] {
     {
       const dim3 grid(Blocks(n, 256));
       const dim3 block(256);
       const DevMat& m = embedding;
       if (m.fmt == kF32) {
-        hipLaunchKernelGGL(EmbedKernel<kF32>, grid, block, 0, nullptr, m.q, m.cols,
+        hipLaunchKernelGGL(EmbedKernel<kF32>, grid, block, 0, queue, m.q, m.cols,
                            tokens, stream, streams, n_tokens);
       } else if (m.fmt == kF16) {
-        hipLaunchKernelGGL(EmbedKernel<kF16>, grid, block, 0, nullptr, m.q, m.cols,
+        hipLaunchKernelGGL(EmbedKernel<kF16>, grid, block, 0, queue, m.q, m.cols,
                            tokens, stream, streams, n_tokens);
       } else {
-        hipLaunchKernelGGL(EmbedKernel<kNative>, grid, block, 0, nullptr, m.q,
+        hipLaunchKernelGGL(EmbedKernel<kNative>, grid, block, 0, queue, m.q,
                            m.cols, tokens, stream, streams, n_tokens);
       }
     }
@@ -2203,6 +2288,8 @@ struct Engine::Impl {
                     static_cast<std::size_t>(n_tokens), *observed);
       }
     }
+    };
+    body();
     st.position += static_cast<std::size_t>(n_tokens);
     if (host_logits == nullptr) {
       NANO_HIP(hipDeviceSynchronize());
