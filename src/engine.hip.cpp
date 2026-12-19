@@ -29,6 +29,7 @@ namespace {
 enum MatFormat : int {
   kF32 = 0,     // float
   kF16 = 1,     // half
+  kBF16 = 3,    // upper half of a float
   kNative = 2,  // GGUF blocks of type `gtype`
 };
 
@@ -128,6 +129,10 @@ __global__ void GemmKernel(const void* q, int rows, int cols, const float* x,
       const float* p = static_cast<const float*>(q) + row * cols + c;
       for (int i = 0; i < 8; ++i)
         w[i] = p[i];
+    } else if (FMT == kBF16) {
+      const std::uint16_t* p = static_cast<const std::uint16_t*>(q) + row * cols + c;
+      for (int i = 0; i < 8; ++i)
+        w[i] = BitsToFloat(static_cast<std::uint32_t>(p[i]) << 16U);
     } else {
       const _Float16* p = static_cast<const _Float16*>(q) + row * cols + c;
       for (int i = 0; i < 8; ++i)
@@ -179,47 +184,73 @@ __global__ void EmbedKernel(const void* q, int cols,
     streams[(t * n_stream + s) * cols + e] = value;
 }
 
-// out[t] = rms_norm(sum_s w[s] * streams[t][s]) * norm; one block per token.
-__global__ void StreamReadKernel(const float* streams, const float* w,
-                                 const float* norm, float eps, float* out,
-                                 int width, int n_stream) {
-  __shared__ float acc[kWideBlock];
+// One pass over a token's streams, one block per token: an optional write
+//   streams[r] = sum_s mix[r][s] * streams[s] + w[r] * (update + update2)
+// and then up to two reads
+//   out_k = rms_norm(sum_s read_k[s] * streams[s]) * norm_k.
+__global__ void StreamStepKernel(float* streams, const float* mix, const float* w,
+                                 const float* update, const float* update2,
+                                 const float* rw0, const float* rn0, float* ro0,
+                                 const float* rw1, const float* rn1, float* ro1,
+                                 float eps, int width, int n_stream) {
+  __shared__ float acc[2][kWideBlock];
   const int tid = static_cast<int>(threadIdx.x);
   const std::size_t t = blockIdx.x;
-  float squares = 0.0F;
+  float squares0 = 0.0F;
+  float squares1 = 0.0F;
   for (int e = tid; e < width; e += kWideBlock) {
-    float value = 0.0F;
+    float val[8];
     for (int s = 0; s < n_stream; ++s)
-      value += w[s] * streams[(t * n_stream + s) * width + e];
-    out[t * width + e] = value;
-    squares += value * value;
+      val[s] = streams[(t * n_stream + s) * width + e];
+    if (update != nullptr) {
+      float u = update[t * width + e];
+      if (update2 != nullptr)
+        u += update2[t * width + e];
+      float next[8];
+      for (int r = 0; r < n_stream; ++r) {
+        float value = w[r] * u;
+        for (int s = 0; s < n_stream; ++s)
+          value += mix[r * n_stream + s] * val[s];
+        next[r] = value;
+        streams[(t * n_stream + r) * width + e] = value;
+      }
+      for (int s = 0; s < n_stream; ++s)
+        val[s] = next[s];
+    }
+    if (ro0 != nullptr) {
+      float value = 0.0F;
+      for (int s = 0; s < n_stream; ++s)
+        value += rw0[s] * val[s];
+      ro0[t * width + e] = value;
+      squares0 += value * value;
+    }
+    if (ro1 != nullptr) {
+      float value = 0.0F;
+      for (int s = 0; s < n_stream; ++s)
+        value += rw1[s] * val[s];
+      ro1[t * width + e] = value;
+      squares1 += value * value;
+    }
   }
-  acc[tid] = squares;
-  NANO_REDUCE_SUM(acc, kWideBlock)
-  const float scale = 1.0F / sqrtf(acc[0] / static_cast<float>(width) + eps);
-  for (int e = tid; e < width; e += kWideBlock)
-    out[t * width + e] *= scale * norm[e];
-}
-
-// streams[t][r] = sum_s mix[r][s] * streams[t][s] + w[r] * update[t].
-__global__ void StreamWriteKernel(float* streams, const float* mix,
-                                  const float* w, const float* update, int width,
-                                  int n_stream, int n_tokens) {
-  const std::size_t index =
-      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
-  if (index >= static_cast<std::size_t>(n_tokens) * width)
-    return;
-  const std::size_t t = index / width;
-  const std::size_t e = index % width;
-  float old[8];
-  for (int s = 0; s < n_stream; ++s)
-    old[s] = streams[(t * n_stream + s) * width + e];
-  const float u = update[index];
-  for (int r = 0; r < n_stream; ++r) {
-    float value = w[r] * u;
-    for (int s = 0; s < n_stream; ++s)
-      value += mix[r * n_stream + s] * old[s];
-    streams[(t * n_stream + r) * width + e] = value;
+  acc[0][tid] = squares0;
+  acc[1][tid] = squares1;
+  for (int step = kWideBlock >> 1; step > 0; step >>= 1) {
+    __syncthreads();
+    if (tid < step) {
+      acc[0][tid] += acc[0][tid + step];
+      acc[1][tid] += acc[1][tid + step];
+    }
+  }
+  __syncthreads();
+  if (ro0 != nullptr) {
+    const float scale = 1.0F / sqrtf(acc[0][0] / static_cast<float>(width) + eps);
+    for (int e = tid; e < width; e += kWideBlock)
+      ro0[t * width + e] *= scale * rn0[e];
+  }
+  if (ro1 != nullptr) {
+    const float scale = 1.0F / sqrtf(acc[1][0] / static_cast<float>(width) + eps);
+    for (int e = tid; e < width; e += kWideBlock)
+      ro1[t * width + e] *= scale * rn1[e];
   }
 }
 
@@ -230,18 +261,11 @@ __global__ void ReluSqrKernel(float* x, std::size_t n) {
     x[index] = ReluSqr(x[index]);
 }
 
-__global__ void AddKernel(float* a, const float* b, std::size_t n) {
-  const std::size_t index =
-      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
-  if (index < n)
-    a[index] += b[index];
-}
-
 // Causal convolution over time with SiLU: `history` holds the three inputs
 // before this chunk, oldest first.
 __global__ void ConvKernel(const float* history, const float* input,
-                           const float* kernel, float* out, int channels,
-                           int taps, int n_tokens) {
+                           int stride, const float* kernel, float* out,
+                           int channels, int taps, int n_tokens) {
   const std::size_t index =
       blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
   if (index >= static_cast<std::size_t>(n_tokens) * channels)
@@ -252,7 +276,7 @@ __global__ void ConvKernel(const float* history, const float* input,
   for (int k = 0; k < taps; ++k) {
     const int r = t + k - (taps - 1);
     const float value = r < 0 ? history[(r + taps - 1) * static_cast<std::size_t>(channels) + c]
-                              : input[r * static_cast<std::size_t>(channels) + c];
+                              : input[r * static_cast<std::size_t>(stride) + c];
     sum += value * kernel[c * taps + k];
   }
   out[index] = sum * Sigmoid(sum);
@@ -260,8 +284,8 @@ __global__ void ConvKernel(const float* history, const float* input,
 
 // The history after this chunk: the last taps-1 rows of [history; input].
 __global__ void ConvHistoryKernel(const float* history, const float* input,
-                                  float* next, int channels, int taps,
-                                  int n_tokens) {
+                                  int stride, float* next, int channels,
+                                  int taps, int n_tokens) {
   const std::size_t index =
       blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
   const int keep = taps - 1;
@@ -271,7 +295,7 @@ __global__ void ConvHistoryKernel(const float* history, const float* input,
   const std::size_t c = index % channels;
   const int r = n_tokens - keep + j;
   next[index] = r < 0 ? history[(r + keep) * static_cast<std::size_t>(channels) + c]
-                      : input[r * static_cast<std::size_t>(channels) + c];
+                      : input[r * static_cast<std::size_t>(stride) + c];
 }
 
 // In-place L2 normalization of `vectors` consecutive vectors of `width`
@@ -294,7 +318,8 @@ __global__ void L2NormKernel(float* x, int stride, int vectors, int width,
 // registers. `mixed` holds, per token, the normalized queries [h][d], the
 // normalized keys [r][h][d] and the values [r][h][v].
 __global__ void DeltaStepKernel(const float* mixed, const float* beta_raw,
-                                const float* alpha_raw, const float* dt_bias,
+                                const float* alpha_raw, int gate_stride,
+                                const float* dt_bias,
                                 const float* a, float* state, float* out,
                                 int n_tokens, int channels, int h, int v, int r) {
   constexpr int kD = 128;
@@ -313,7 +338,7 @@ __global__ void DeltaStepKernel(const float* mixed, const float* beta_raw,
   const float inv = 1.0F / sqrtf(static_cast<float>(kD));
   for (int t = 0; t < n_tokens; ++t) {
     const float* m = mixed + static_cast<std::size_t>(t) * channels;
-    const float x = alpha_raw[t * h + head] + dt_bias[head];
+    const float x = alpha_raw[t * gate_stride + head] + dt_bias[head];
     const float softplus = x > 20.0F ? x : logf(1.0F + expf(x));
     const float decay = expf(softplus * a[head]);
     for (int i = 0; i < kSeg; ++i)
@@ -327,7 +352,7 @@ __global__ void DeltaStepKernel(const float* mixed, const float* beta_raw,
       predicted += __shfl_xor(predicted, 2);
       const float value = m[h * kD * (1 + r) + (u * h + head) * v + j];
       const float delta =
-          (value - predicted) * Sigmoid(beta_raw[t * r * h + u * h + head]);
+          (value - predicted) * Sigmoid(beta_raw[t * gate_stride + u * h + head]);
       for (int i = 0; i < kSeg; ++i)
         s[i] = __builtin_fmaf(delta, key[i], s[i]);
     }
@@ -346,14 +371,14 @@ __global__ void DeltaStepKernel(const float* mixed, const float* beta_raw,
 
 // out = rms_norm_per_group(out * silu(gate)) * norm; one block per
 // (token, group), block size = values per group (64).
-__global__ void DeltaGateKernel(float* out, const float* gate, const float* norm,
-                                float eps, int h, int v) {
+__global__ void DeltaGateKernel(float* out, const float* gate, int stride,
+                                const float* norm, float eps, int h, int v) {
   __shared__ float acc[64];
   const int tid = static_cast<int>(threadIdx.x);
   const std::size_t t = blockIdx.x / h;
   const std::size_t head = blockIdx.x % h;
   const std::size_t at = (t * h + head) * v + tid;
-  const float g = gate[at];
+  const float g = gate[t * static_cast<std::size_t>(stride) + head * v + tid];
   const float value = out[at] * g * Sigmoid(g);
   acc[tid] = value * value;
   NANO_REDUCE_SUM(acc, 64)
@@ -511,6 +536,11 @@ __global__ void ExpertKernel(const std::uint8_t* nib, const std::uint8_t* ex,
   // The up product has few blocks per row, so there a wave takes four rows
   // (eight lanes each); the down product gives a row the whole wave.
   constexpr int kLanes = kUp ? 8 : 32;
+  // The sixteen code values, looked up instead of computed per weight.
+  __shared__ float s_value[16];
+  if (threadIdx.x < 16)
+    s_value[threadIdx.x] = Fp4Value(threadIdx.x);
+  __syncthreads();
   const int lane = static_cast<int>(threadIdx.x) % kLanes;
   const int row = static_cast<int>(blockIdx.x * (blockDim.x / kLanes) +
                                    threadIdx.x / kLanes);
@@ -540,10 +570,10 @@ __global__ void ExpertKernel(const std::uint8_t* nib, const std::uint8_t* ex,
     // nibbles of the first and second eight bytes, 16-31 the high nibbles.
     for (int q = 0; q < 8; ++q) {
       const std::uint32_t word = words[((q >> 1) & 1) * 2 + (q & 1)] >> (q >= 4 ? 4 : 0);
-      const float w0 = Fp4Value(word & 15U);
-      const float w1 = Fp4Value((word >> 8U) & 15U);
-      const float w2 = Fp4Value((word >> 16U) & 15U);
-      const float w3 = Fp4Value((word >> 24U) & 15U);
+      const float w0 = s_value[word & 15U];
+      const float w1 = s_value[(word >> 8U) & 15U];
+      const float w2 = s_value[(word >> 16U) & 15U];
+      const float w3 = s_value[(word >> 24U) & 15U];
       for (int n = 0; n < NT; ++n) {
         const float4 xv = *reinterpret_cast<const float4*>(xs[n] + b * 32 + q * 4);
         float p = part[n];
@@ -846,9 +876,9 @@ struct LayerWeights {
   float* ffn_norm{nullptr};
   float* pre_exp_norm{nullptr};
   // Mixer.
-  DevMat wq, wk, wv, wo, wg;
-  DevMat qkv;  // delta net: q, k and v stacked
-  DevMat alpha, beta;
+  DevMat wq, wk, wv, wo;
+  DevMat qkv;  // delta net: q, k, v and the output gate stacked
+  DevMat ab;   // delta net: beta and alpha stacked
   float* conv{nullptr};
   float* ssm_a{nullptr};
   float* ssm_dt{nullptr};
@@ -962,9 +992,7 @@ struct Engine::Impl {
   float* wide_a{nullptr};  // [chunk][max(channels, dense hidden)]
   float* wide_b{nullptr};
   float* history_next{nullptr};
-  float* beta{nullptr};
-  float* alpha{nullptr};
-  float* gate{nullptr};
+  float* beta{nullptr};  // [chunk][beta, alpha]
   float* delta_out{nullptr};
   float* attn_q{nullptr};
   float* attn_out{nullptr};
@@ -1059,6 +1087,22 @@ struct Engine::Impl {
     const auto* raw = static_cast<const std::uint8_t*>(t.data);
     switch (t.type) {
       case kTypeF32: {
+        // A matrix converted from BF16 keeps 16 significant bits; storing
+        // those halves the bytes read per token and changes no value.
+        bool narrow = n >= 65536;
+        for (std::size_t i = 0; narrow && i < n; ++i) {
+          std::uint32_t bits;
+          std::memcpy(&bits, raw + 4 * i, 4);
+          narrow = (bits & 0xFFFFU) == 0;
+        }
+        if (narrow) {
+          m.fmt = kBF16;
+          std::vector<std::uint16_t> host(n);
+          for (std::size_t i = 0; i < n; ++i)
+            host[i] = Load16(raw + 4 * i + 2);
+          m.q = Upload(host);
+          break;
+        }
         m.fmt = kF32;
         float* p = Alloc<float>(n, true);
         NANO_HIP(hipMemcpy(p, raw, n * sizeof(float), hipMemcpyHostToDevice));
@@ -1220,13 +1264,13 @@ struct Engine::Impl {
         l.wv = UploadMat(layout, p + "attn_v.weight");
       } else {
         l.qkv = UploadStacked(layout, {p + "attn_q.weight", p + "attn_k.weight",
-                                       p + "attn_v.weight"});
-        if (l.qkv.rows != channels)
+                                       p + "attn_v.weight", p + "attn_gate.weight"});
+        l.ab = UploadStacked(layout, {p + "ssm_beta.weight", p + "ssm_alpha.weight"});
+        if (l.qkv.rows != channels + groups * value ||
+            l.ab.rows != (updates + 1) * groups) {
           throw std::runtime_error("layer " + std::to_string(il) +
                                    ": delta-net projections have the wrong size");
-        l.wg = UploadMat(layout, p + "attn_gate.weight");
-        l.alpha = UploadMat(layout, p + "ssm_alpha.weight");
-        l.beta = UploadMat(layout, p + "ssm_beta.weight");
+        }
         l.conv = UploadFloats(layout, p + "ssm_conv1d.weight");
         l.ssm_a = UploadFloats(layout, p + "ssm_a.weight");
         l.ssm_dt = UploadFloats(layout, p + "ssm_dt.bias");
@@ -1277,7 +1321,7 @@ struct Engine::Impl {
     // Rows for a whole padded batch, so the batched GEMM may write its padding.
     const std::size_t chunk =
         (options.chunk_tokens + kBatchPad - 1) / kBatchPad * kBatchPad;
-    std::size_t wide = static_cast<std::size_t>(channels);
+    std::size_t wide = static_cast<std::size_t>(channels) + groups * value;
     for (const LayerSpec& spec : c.layers)
       wide = std::max<std::size_t>(wide, spec.ffn_length);
     wide = std::max<std::size_t>(wide, static_cast<std::size_t>(heads) * head_width);
@@ -1290,9 +1334,7 @@ struct Engine::Impl {
     wide_a = Alloc<float>(chunk * wide);
     wide_b = Alloc<float>(chunk * wide);
     history_next = Alloc<float>(static_cast<std::size_t>(taps - 1) * channels);
-    beta = Alloc<float>(chunk * updates * groups);
-    alpha = Alloc<float>(chunk * groups);
-    gate = Alloc<float>(chunk * groups * value);
+    beta = Alloc<float>(chunk * (updates + 1) * groups);
     delta_out = Alloc<float>(chunk * groups * value);
     attn_q = Alloc<float>(chunk * heads * head_width);
     attn_out = Alloc<float>(chunk * heads * head_width);
@@ -1344,38 +1386,67 @@ struct Engine::Impl {
     }
     const dim3 block(256);
     const unsigned row_blocks = Blocks(static_cast<std::size_t>(m.rows), 8);
-    if (n_tokens == 1) {
-      const dim3 grid(row_blocks, 1);
-      if (m.fmt == kF32) {
-        GemmKernel<kF32, 1><<<grid, block>>>(m.q, m.rows, m.cols, x, xstride, y,
-                                             ystride, n_tokens);
-      } else {
-        GemmKernel<kF16, 1><<<grid, block>>>(m.q, m.rows, m.cols, x, xstride, y,
-                                             ystride, n_tokens);
-      }
+    // Tokens per wave: the weights of a row are read once per group. Every
+    // (row, token) sum runs in the same order whatever the group size.
+    const int group = n_tokens == 1 ? 1 : (n_tokens < 16 ? 4 : 16);
+    const dim3 grid(row_blocks,
+                    Blocks(static_cast<std::size_t>(n_tokens), static_cast<unsigned>(group)));
+#define NANO_GEMM(FMT, NT)                                                   \
+  GemmKernel<FMT, NT><<<grid, block>>>(m.q, m.rows, m.cols, x, xstride, y, \
+                                       ystride, n_tokens)
+#define NANO_GEMM_FMT(FMT)   \
+  if (group == 1) {          \
+    NANO_GEMM(FMT, 1);       \
+  } else if (group == 4) {   \
+    NANO_GEMM(FMT, 4);       \
+  } else {                   \
+    NANO_GEMM(FMT, 16);      \
+  }
+    if (m.fmt == kF32) {
+      NANO_GEMM_FMT(kF32)
+    } else if (m.fmt == kBF16) {
+      NANO_GEMM_FMT(kBF16)
     } else {
-      const dim3 grid(row_blocks, Blocks(static_cast<std::size_t>(n_tokens), 4));
-      if (m.fmt == kF32) {
-        GemmKernel<kF32, 4><<<grid, block>>>(m.q, m.rows, m.cols, x, xstride, y,
-                                             ystride, n_tokens);
-      } else {
-        GemmKernel<kF16, 4><<<grid, block>>>(m.q, m.rows, m.cols, x, xstride, y,
-                                             ystride, n_tokens);
+      NANO_GEMM_FMT(kF16)
+    }
+#undef NANO_GEMM_FMT
+#undef NANO_GEMM
+  }
+
+  // Applies the write of `upd` (+ `upd2`) through (mix, w), when upd is not
+  // null, and then the reads layer `next` starts with: its mixer input and,
+  // before a routed feed-forward, the router input. Past the last layer the
+  // read is the output head's.
+  void StreamStep(const float* mix, const float* w, const float* upd,
+                  const float* upd2, std::size_t next, int n_tokens) const {
+    const float* rw0 = head_read;
+    const float* rn0 = output_norm;
+    const float* rw1 = nullptr;
+    const float* rn1 = nullptr;
+    float* ro1 = nullptr;
+    if (next < layers.size()) {
+      const LayerWeights& l = layers[next];
+      rw0 = l.attn_read;
+      rn0 = l.attn_norm;
+      if (config.layers[next].ffn == FfnKind::kMoe) {
+        rw1 = l.moe_read;
+        rn1 = l.pre_exp_norm;
+        ro1 = routed;
       }
     }
+    hipLaunchKernelGGL(StreamStepKernel, dim3(static_cast<unsigned>(n_tokens)),
+                       dim3(kWideBlock), 0, nullptr, stream, mix, w, upd, upd2,
+                       rw0, rn0, cur, rw1, rn1, ro1, config.rms_norm_epsilon,
+                       width, streams);
   }
 
-  void Read(const float* w, const float* norm, float* out, int n_tokens) const {
-    hipLaunchKernelGGL(StreamReadKernel, dim3(static_cast<unsigned>(n_tokens)),
-                       dim3(kWideBlock), 0, nullptr, stream, w, norm,
-                       config.rms_norm_epsilon, out, width, streams);
-  }
-
-  void Write(const float* mix, const float* w, const float* upd,
-             int n_tokens) const {
-    const std::size_t n = static_cast<std::size_t>(n_tokens) * width;
-    hipLaunchKernelGGL(StreamWriteKernel, dim3(Blocks(n, 256)), dim3(256), 0,
-                       nullptr, stream, mix, w, upd, width, streams, n_tokens);
+  // The write of the mixer's update and the read of the feed-forward input.
+  void StreamMid(const LayerWeights& l, int n_tokens) const {
+    hipLaunchKernelGGL(StreamStepKernel, dim3(static_cast<unsigned>(n_tokens)),
+                       dim3(kWideBlock), 0, nullptr, stream, l.attn_mix,
+                       l.attn_write, update, nullptr, l.ffn_read, l.ffn_norm, cur,
+                       nullptr, nullptr, nullptr, config.rms_norm_epsilon, width,
+                       streams);
   }
 
   void ReluSquare(float* x, std::size_t n) const {
@@ -1410,18 +1481,19 @@ struct Engine::Impl {
 
   void DeltaNet(const LayerWeights& l, Session::State& st, int il,
                 int n_tokens) const {
-    // q, k, v side by side.
+    // q, k, v and the output gate side by side.
+    const int stride = l.qkv.rows;
+    const int gate_stride = l.ab.rows;
     Mul(l.qkv, cur, wide_a, n_tokens, true);
-    Mul(l.wg, cur, gate, n_tokens, false);
     prof.Mark(kStGdnProj);
     const std::size_t n = static_cast<std::size_t>(n_tokens) * channels;
     hipLaunchKernelGGL(ConvKernel, dim3(Blocks(n, 256)), dim3(256), 0, nullptr,
-                       st.history[il], wide_a, l.conv, wide_b, channels, taps,
-                       n_tokens);
+                       st.history[il], wide_a, stride, l.conv, wide_b, channels,
+                       taps, n_tokens);
     const std::size_t hist = static_cast<std::size_t>(taps - 1) * channels;
     hipLaunchKernelGGL(ConvHistoryKernel, dim3(Blocks(hist, 256)), dim3(256), 0,
-                       nullptr, st.history[il], wide_a, history_next, channels,
-                       taps, n_tokens);
+                       nullptr, st.history[il], wide_a, stride, history_next,
+                       channels, taps, n_tokens);
     NANO_HIP(hipMemcpyAsync(st.history[il], history_next, hist * sizeof(float),
                             hipMemcpyDeviceToDevice, nullptr));
     const int vectors = groups * (1 + updates);
@@ -1430,18 +1502,18 @@ struct Engine::Impl {
                        0, nullptr, wide_b, channels, vectors, key, 1e-6F);
     prof.Mark(kStGdnConv);
     // `cur` is still the input quantized last on the batched path.
-    Mul(l.beta, cur, beta, n_tokens, false);
-    Mul(l.alpha, cur, alpha, n_tokens, false);
+    Mul(l.ab, cur, beta, n_tokens, false);
     prof.Mark(kStGdnAB);
     hipLaunchKernelGGL(DeltaStepKernel,
                        dim3(Blocks(static_cast<std::size_t>(groups) * value * 4, 256)),
-                       dim3(256), 0, nullptr, wide_b, beta, alpha, l.ssm_dt,
-                       l.ssm_a, st.delta[il], delta_out, n_tokens, channels,
-                       groups, value, updates);
+                       dim3(256), 0, nullptr, wide_b, beta,
+                       beta + static_cast<std::size_t>(updates) * groups,
+                       gate_stride, l.ssm_dt, l.ssm_a, st.delta[il], delta_out,
+                       n_tokens, channels, groups, value, updates);
     prof.Mark(kStGdnStep);
     hipLaunchKernelGGL(DeltaGateKernel,
                        dim3(static_cast<unsigned>(n_tokens * groups)), dim3(64), 0,
-                       nullptr, delta_out, gate, l.ssm_norm,
+                       nullptr, delta_out, wide_a + channels, stride, l.ssm_norm,
                        config.rms_norm_epsilon, groups, value);
     prof.Mark(kStGdnGate);
     Mul(l.wo, delta_out, update, n_tokens, true);
@@ -1585,10 +1657,8 @@ struct Engine::Impl {
     const int shared = l.up_shexp.rows;
     Mul(l.up_shexp, cur, wide_a, n_tokens, true);
     ReluSquare(wide_a, static_cast<std::size_t>(n_tokens) * shared);
+    // The stream write adds `update2` to the routed result.
     Mul(l.down_shexp, wide_a, update2, n_tokens, true);
-    const std::size_t n = static_cast<std::size_t>(n_tokens) * width;
-    hipLaunchKernelGGL(AddKernel, dim3(Blocks(n, 256)), dim3(256), 0, nullptr,
-                       update, update2, n);
     prof.Mark(kStShared);
   }
 
@@ -1617,32 +1687,34 @@ struct Engine::Impl {
                            m.cols, tokens, stream, streams, n_tokens);
       }
     }
+    StreamStep(nullptr, nullptr, nullptr, nullptr, 0, n_tokens);
     for (std::size_t il = 0; il < layers.size(); ++il) {
       const LayerSpec& spec = config.layers[il];
       const LayerWeights& l = layers[il];
-      Read(l.attn_read, l.attn_norm, cur, n_tokens);
-      if (spec.ffn == FfnKind::kMoe)
-        Read(l.moe_read, l.pre_exp_norm, routed, n_tokens);
       prof.Mark(kStStream);
       if (spec.mixer == MixerKind::kDeltaNet) {
         DeltaNet(l, st, static_cast<int>(il), n_tokens);
       } else {
         Attention(l, st, static_cast<int>(il), n_tokens);
       }
-      Write(l.attn_mix, l.attn_write, update, n_tokens);
-      if (spec.ffn != FfnKind::kNone) {
-        Read(l.ffn_read, l.ffn_norm, cur, n_tokens);
+      // Each write also reads what comes next: the feed-forward input, or the
+      // next layer's inputs.
+      if (spec.ffn == FfnKind::kNone) {
+        StreamStep(l.attn_mix, l.attn_write, update, nullptr, il + 1, n_tokens);
+      } else {
+        StreamMid(l, n_tokens);
         prof.Mark(kStStream);
         if (spec.ffn == FfnKind::kMoe) {
           Moe(l, n_tokens);
+          StreamStep(l.ffn_mix, l.ffn_write, update, update2, il + 1, n_tokens);
         } else {
           const int hidden = l.ffn_up.rows;
           Mul(l.ffn_up, cur, wide_a, n_tokens, true);
           ReluSquare(wide_a, static_cast<std::size_t>(n_tokens) * hidden);
           Mul(l.ffn_down, wide_a, update, n_tokens, true);
           prof.Mark(kStDense);
+          StreamStep(l.ffn_mix, l.ffn_write, update, nullptr, il + 1, n_tokens);
         }
-        Write(l.ffn_mix, l.ffn_write, update, n_tokens);
       }
       prof.Mark(kStStream);
       if (observer != nullptr && *observer) {
@@ -1659,8 +1731,7 @@ struct Engine::Impl {
       NANO_HIP(hipDeviceSynchronize());
       return;
     }
-    Read(head_read, output_norm, cur, n_tokens);
-    prof.Mark(kStStream);
+    // `cur` holds the output head's read from the last stream step.
     const std::size_t vocab = config.vocab_size;
     if (all_logits) {
       if (logits_rows < static_cast<std::size_t>(n_tokens)) {
