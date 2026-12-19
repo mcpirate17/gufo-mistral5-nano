@@ -564,6 +564,34 @@ __global__ void IndexScoreKernel(const float* qt, int q_stride, const float* key
   scores[static_cast<std::size_t>(t) * score_stride + j] = score * scale;
 }
 
+// The same scores for the float path, where few tokens arrive at a time: one
+// wave per key and token, the lanes sharing each dot product. `q` is
+// [token][head * dim + c].
+__global__ void IndexScoreWaveKernel(const float* q, const float* keys,
+                                     const float* weights, float* scores,
+                                     int score_stride, int past, int first_token,
+                                     int heads, int dim, float scale) {
+  const int lane = static_cast<int>(threadIdx.x & 31U);
+  const int j = static_cast<int>(blockIdx.x * (blockDim.x >> 5U) + (threadIdx.x >> 5U));
+  const int t = first_token + static_cast<int>(blockIdx.y);
+  if (j > past + t)
+    return;
+  const int per_lane = dim / 32;
+  const float* kp = keys + static_cast<std::size_t>(j) * dim + lane * per_lane;
+  const float* qp = q + static_cast<std::size_t>(t) * heads * dim + lane * per_lane;
+  float score = 0.0F;
+  for (int h = 0; h < heads; ++h) {
+    float a = 0.0F;
+    for (int c = 0; c < per_lane; ++c)
+      a = __builtin_fmaf(qp[h * dim + c], kp[c], a);
+    for (int off = 16; off > 0; off >>= 1)
+      a += __shfl_xor(a, off);
+    score += (a > 0.0F ? a : 0.0F) * weights[static_cast<std::size_t>(t) * heads + h];
+  }
+  if (lane == 0)
+    scores[static_cast<std::size_t>(t) * score_stride + j] = score * scale;
+}
+
 __device__ inline std::uint32_t ScoreKey(float value) {
   std::uint32_t bits;
   __builtin_memcpy(&bits, &value, sizeof(bits));
@@ -1461,7 +1489,7 @@ struct Engine::Impl {
     window = std::min(window, static_cast<int>(options.max_context));
     idx_heads = static_cast<int>(c.indexer_head_count);
     idx_dim = static_cast<int>(c.indexer_key_length);
-    if (idx_dim > kWideBlock || idx_heads > 16)
+    if (idx_dim > kWideBlock || idx_dim % 32 != 0 || idx_heads > 16)
       throw std::runtime_error("indexer dimensions are outside the engine's kernels");
     if (streams > 8 || key != 128 || value != 64 || head_width != kWideBlock ||
         c.value_length != c.key_length || heads > 16 || experts > 1024 || used > 32 ||
@@ -1809,20 +1837,30 @@ struct Engine::Impl {
                          dim3(kWideBlock), 0, nullptr, cur, width, wide_a, width,
                          l.idx_qn_w, l.idx_qn_b, width, config.layer_norm_epsilon);
       Mul(l.idx_q, wide_a, idx_tmp, n_tokens, true);
-      const int q_stride = static_cast<int>(
-          (options.chunk_tokens + kBatchPad - 1) / kBatchPad * kBatchPad);
-      hipLaunchKernelGGL(TransposeKernel,
-                         dim3(Blocks(static_cast<std::size_t>(n_tokens) * qw, 256)),
-                         dim3(256), 0, nullptr, idx_tmp, qw, idx_qt, q_stride, qw,
-                         n_tokens);
       const int stride = static_cast<int>(options.max_context);
-      hipLaunchKernelGGL(
-          IndexScoreKernel,
-          dim3(Blocks(static_cast<std::size_t>(past + n_tokens), 8),
-               Blocks(static_cast<std::size_t>(n_tokens - first_indexed), 32)),
-          dim3(256), 0, nullptr, idx_qt, q_stride, st.index[il], idx_w, idx_scores,
-          stride, past, n_tokens, first_indexed, idx_heads, idx_dim,
-          1.0F / std::sqrt(static_cast<float>(qw)));
+      const float idx_scale = 1.0F / std::sqrt(static_cast<float>(qw));
+      if (batched) {
+        const int q_stride = static_cast<int>(
+            (options.chunk_tokens + kBatchPad - 1) / kBatchPad * kBatchPad);
+        hipLaunchKernelGGL(TransposeKernel,
+                           dim3(Blocks(static_cast<std::size_t>(n_tokens) * qw, 256)),
+                           dim3(256), 0, nullptr, idx_tmp, qw, idx_qt, q_stride, qw,
+                           n_tokens);
+        hipLaunchKernelGGL(
+            IndexScoreKernel,
+            dim3(Blocks(static_cast<std::size_t>(past + n_tokens), 8),
+                 Blocks(static_cast<std::size_t>(n_tokens - first_indexed), 32)),
+            dim3(256), 0, nullptr, idx_qt, q_stride, st.index[il], idx_w,
+            idx_scores, stride, past, n_tokens, first_indexed, idx_heads, idx_dim,
+            idx_scale);
+      } else {
+        hipLaunchKernelGGL(
+            IndexScoreWaveKernel,
+            dim3(Blocks(static_cast<std::size_t>(past + n_tokens), 8),
+                 static_cast<unsigned>(n_tokens - first_indexed)),
+            dim3(256), 0, nullptr, idx_tmp, st.index[il], idx_w, idx_scores,
+            stride, past, first_indexed, idx_heads, idx_dim, idx_scale);
+      }
       hipLaunchKernelGGL(IndexSelectKernel,
                          dim3(static_cast<unsigned>(n_tokens - first_indexed)),
                          dim3(kWideBlock), 0, nullptr, idx_scores, stride, idx_sel,

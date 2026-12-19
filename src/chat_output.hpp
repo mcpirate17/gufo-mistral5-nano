@@ -29,6 +29,8 @@ inline constexpr std::string_view kThinkOpen = "[THINK]";
 inline constexpr std::string_view kThinkClose = "[/THINK]";
 inline constexpr std::string_view kToolCallsOpen = "[TOOL_CALLS]";
 inline constexpr std::string_view kToolArgs = "[ARGS]";
+/// What the call grammar puts after a call's JSON object (see ToolSyntax()).
+inline constexpr std::string_view kToolCallClose = "\n";
 inline constexpr std::string_view kToolDialectId = "mistral5-nano";
 
 /// Control tokens of the reasoning block, for TextModelRunner::

@@ -331,12 +331,16 @@ sampling::JsonConstraint::ToolSyntax ToolSyntax(std::string_view open) {
   syntax.open = std::string(open);
   syntax.name_suffix = std::string(kToolArgs);
   syntax.name_delimiters = "[";
+  // The model ends a call with its JSON object, but the host's call grammar
+  // needs a closing literal: one newline, which costs the model one token.
+  syntax.close = std::string(kToolCallClose);
   return syntax;
 }
 
 ext::ToolDialect MakeToolDialect(std::string_view open) {
   ext::ToolDialect dialect;
   dialect.markers = {open};
+  dialect.closers = {kToolCallClose};
   dialect.scan_tool_calls = &ScanToolCalls;
   dialect.id = std::string(kToolDialectId);
   dialect.syntax = ToolSyntax(open);
