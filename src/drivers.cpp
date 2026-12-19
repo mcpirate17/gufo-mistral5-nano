@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -162,7 +164,7 @@ int RunPrompt(const ext::TextPromptOptions& opt, const core::GgufReader& reader,
     return 1;
   }
   Loaded model;
-  if (!Load(reader, opt.max_context, 1024, opt.verbose, &model)) {
+  if (!Load(reader, opt.max_context, 2048, opt.verbose, &model)) {
     PrintModelLoadTime(load_start, false);
     return 1;
   }
@@ -209,9 +211,19 @@ int RunPrompt(const ext::TextPromptOptions& opt, const core::GgufReader& reader,
     auto session = model.engine->NewSession();
     std::vector<float> logits;
     const auto prefill_start = Clock::now();
+    // NANO_PREFILL=exact reads the prompt on the float path, to measure what
+    // the batched path's 8-bit activations change. NANO_TOKENS_OUT=FILE writes
+    // the generated token ids, one per line.
+    const char* prefill_mode = std::getenv("NANO_PREFILL");
+    const bool exact_prefill =
+        prefill_mode != nullptr && std::string_view(prefill_mode) == "exact";
     model.engine->Forward(*session, ToUnsigned(prompt), false, &logits, nullptr,
-                          Engine::Path::kBatched);
+                          exact_prefill ? Engine::Path::kExact
+                                        : Engine::Path::kBatched);
     const double prefill_seconds = Seconds(prefill_start);
+    std::ofstream tokens_out;
+    if (const char* path = std::getenv("NANO_TOKENS_OUT"); path != nullptr)
+      tokens_out.open(path);
 
     const std::vector<sampling::TokenId> history(prompt.begin(), prompt.end());
     sampling::SamplerState sampler(opt.sampling, history);
@@ -225,6 +237,8 @@ int RunPrompt(const ext::TextPromptOptions& opt, const core::GgufReader& reader,
       if (token == tokenizer.eos_id())
         break;
       ++generated;
+      if (tokens_out.is_open())
+        tokens_out << token << '\n';
       const std::int32_t one[] = {token};
       held += tokenizer.Detokenize(one, true);
       const std::size_t keep = IncompleteUtf8Tail(held);
@@ -272,7 +286,7 @@ int RunBenchmark(const ext::TextBenchOptions& options,
     }
   }
   Loaded model;
-  if (!Load(*reader, options.max_context, 1024, options.verbose, &model)) {
+  if (!Load(*reader, options.max_context, 2048, options.verbose, &model)) {
     PrintModelLoadTime(load_start, false);
     return 1;
   }

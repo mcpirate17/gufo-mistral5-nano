@@ -45,12 +45,15 @@ struct DevMat {
 struct DevExperts {
   std::uint8_t* nib{nullptr};
   std::uint8_t* ex{nullptr};
+  int stride{0};  // bytes between rows of `nib`
   int rows{0};
   int cols{0};
   int count{0};
 };
 
 constexpr int kWideBlock = 256;
+// Bytes added between rows of expert codes; see UploadExperts.
+constexpr int kExpertRowPad = 64;
 
 // ---- Device helpers ----------------------------------------------------------
 
@@ -359,28 +362,45 @@ __global__ void DeltaGateKernel(float* out, const float* gate, const float* norm
 }
 
 // Multi-query attention over the cached keys and values, causal within the
-// chunk; one block per (head, token), block size = head width (256).
-__global__ void AttentionKernel(const float* q, const float* keys,
-                                const float* values, float* scores,
-                                int score_stride, float* out, int past, int heads,
-                                int width, float scale) {
+// chunk, in three kernels. Scores: one wave per key and token computes the
+// scaled dot products with every head's query, lane l taking eight columns.
+__global__ void AttnScoreKernel(const float* q, const float* keys, float* scores,
+                                int score_stride, int past, int heads,
+                                float scale) {
+  const int lane = static_cast<int>(threadIdx.x & 31U);
+  const int j = static_cast<int>(blockIdx.x * (blockDim.x >> 5U) + (threadIdx.x >> 5U));
+  const std::size_t t = blockIdx.y;
+  if (j > past + static_cast<int>(t))
+    return;
+  float w[8];
+  const float* kp = keys + static_cast<std::size_t>(j) * kWideBlock + lane * 8;
+  for (int i = 0; i < 8; ++i)
+    w[i] = kp[i];
+  for (int h = 0; h < heads; ++h) {
+    const float* xp = q + (t * heads + h) * kWideBlock + lane * 8;
+    float a = 0.0F;
+    for (int i = 0; i < 8; ++i)
+      a = __builtin_fmaf(w[i], xp[i], a);
+    for (int off = 16; off > 0; off >>= 1)
+      a += __shfl_xor(a, off);
+    if (lane == 0)
+      scores[(t * heads + h) * static_cast<std::size_t>(score_stride) + j] = a * scale;
+  }
+}
+
+// Scores to unnormalized softmax weights and their sum; one block per
+// (head, token).
+__global__ void AttnSoftmaxKernel(float* scores, int score_stride, float* totals,
+                                  int past, int heads) {
   __shared__ float acc[kWideBlock];
   const int tid = static_cast<int>(threadIdx.x);
   const std::size_t head = blockIdx.x;
   const std::size_t t = blockIdx.y;
   const int n = past + static_cast<int>(t) + 1;
-  const float* query = q + (t * heads + head) * width;
   float* sc = scores + (t * heads + head) * static_cast<std::size_t>(score_stride);
   float best = -3.0e38F;
-  for (int j = tid; j < n; j += kWideBlock) {
-    const float* key = keys + static_cast<std::size_t>(j) * width;
-    float dot = 0.0F;
-    for (int i = 0; i < width; ++i)
-      dot += query[i] * key[i];
-    dot *= scale;
-    sc[j] = dot;
-    best = dot > best ? dot : best;
-  }
+  for (int j = tid; j < n; j += kWideBlock)
+    best = sc[j] > best ? sc[j] : best;
   acc[tid] = best;
   for (int step = kWideBlock >> 1; step > 0; step >>= 1) {
     __syncthreads();
@@ -398,11 +418,48 @@ __global__ void AttentionKernel(const float* q, const float* keys,
   }
   acc[tid] = total;
   NANO_REDUCE_SUM(acc, kWideBlock)
-  total = acc[0];
-  float value = 0.0F;
-  for (int j = 0; j < n; ++j)
-    value += sc[j] * values[static_cast<std::size_t>(j) * width + tid];
-  out[(t * heads + head) * width + tid] = value / total;
+  if (tid == 0)
+    totals[t * heads + head] = acc[0];
+}
+
+// out[t][head] = sum_j weight[t][head][j] * values[j] / total; one block per
+// token, one thread per value column, the weights of 32 keys at a time staged
+// in shared memory so the values are read once for all heads.
+__global__ void AttnMixKernel(const float* scores, int score_stride,
+                              const float* totals, const float* values,
+                              float* out, int past, int heads) {
+  constexpr int kTile = 32;
+  constexpr int kH = 16;
+  __shared__ float s_p[kH][kTile];
+  const int tid = static_cast<int>(threadIdx.x);
+  const std::size_t t = blockIdx.x;
+  const int n = past + static_cast<int>(t) + 1;
+  float acc[kH];
+#pragma unroll
+  for (int h = 0; h < kH; ++h)
+    acc[h] = 0.0F;
+  for (int j0 = 0; j0 < n; j0 += kTile) {
+    for (int u = 0; u < 2; ++u) {
+      const int index = tid * 2 + u;
+      const int h = index / kTile;
+      const int j = j0 + index % kTile;
+      s_p[h][index % kTile] =
+          (h < heads && j < n)
+              ? scores[(t * heads + h) * static_cast<std::size_t>(score_stride) + j]
+              : 0.0F;
+    }
+    __syncthreads();
+    for (int jj = 0; jj < kTile; ++jj) {
+      const int j = j0 + jj < n ? j0 + jj : n - 1;
+      const float v = values[static_cast<std::size_t>(j) * kWideBlock + tid];
+#pragma unroll
+      for (int h = 0; h < kH; ++h)
+        acc[h] = __builtin_fmaf(s_p[h][jj], v, acc[h]);
+    }
+    __syncthreads();
+  }
+  for (int h = 0; h < heads; ++h)
+    out[(t * heads + h) * kWideBlock + tid] = acc[h] / totals[t * heads + h];
 }
 
 // Sigmoid routing with a score-space bias: the top `used` experts by
@@ -450,7 +507,7 @@ template <int NT, bool kUp>
 __global__ void ExpertKernel(const std::uint8_t* nib, const std::uint8_t* ex,
                              const int* item_expert, const int* item_slots,
                              const float* x, float* out, int used, int rows,
-                             int cols) {
+                             int cols, int stride) {
   // The up product has few blocks per row, so there a wave takes four rows
   // (eight lanes each); the down product gives a row the whole wave.
   constexpr int kLanes = kUp ? 8 : 32;
@@ -461,7 +518,7 @@ __global__ void ExpertKernel(const std::uint8_t* nib, const std::uint8_t* ex,
     return;
   const std::size_t item = blockIdx.y;
   const std::size_t base = static_cast<std::size_t>(item_expert[item]) * rows + row;
-  const std::uint8_t* codes = nib + base * (cols / 2);
+  const std::uint8_t* codes = nib + base * stride;
   const std::uint8_t* exps = ex + base * (cols / 32);
   const float* xs[NT];
   int slots[NT];
@@ -511,59 +568,180 @@ __global__ void ExpertKernel(const std::uint8_t* nib, const std::uint8_t* ex,
   }
 }
 
-// The same products with one lane per output row: every lane of a wave reads
-// the same activations and its own row of weights, block after block. Used by
-// the batched path, where an item carries NT slots.
-template <int NT, bool kUp>
-__global__ void ExpertRowsKernel(const std::uint8_t* nib, const std::uint8_t* ex,
-                                 const int* item_expert, const int* item_slots,
-                                 const float* x, float* out, int used, int rows,
-                                 int cols) {
-  const int row = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (row >= rows)
+// ---- 8-bit expert route (batched path) -----------------------------------------
+
+using I32x4 = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+using I32x8 = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+
+// Four MXFP4 codes, one per byte, to four int8 (twice the E2M1 value).
+__device__ inline std::uint32_t Fp4Bytes(std::uint32_t w) {
+  const std::uint32_t low2 = w & 0x03030303U;
+  const std::uint32_t b2 = (0x02020202U + (w & 0x01010101U)) << 1U;
+  const std::uint32_t wide = ((w >> 1U) & 0x01010101U) * 0xFFU;
+  const std::uint32_t big = b2 + (b2 & wide);
+  const std::uint32_t high = ((w >> 2U) & 0x01010101U) * 0xFFU;
+  const std::uint32_t mag = (big & high) | (low2 & ~high);
+  const std::uint32_t sign = ((w >> 3U) & 0x01010101U) * 0xFFU;
+  const std::uint32_t neg = (0x80808080U - mag) ^ 0x80808080U;
+  return (neg & sign) | (mag & ~sign);
+}
+
+// Rows of `cols` floats to int8 with one scale per 32 values: q = round(x / d),
+// d = max|x| / 127. One wave per block of 32 values.
+__global__ void QuantRowsKernel(const float* x, std::int8_t* q, float* d,
+                                std::size_t blocks) {
+  const int lane = static_cast<int>(threadIdx.x & 31U);
+  const std::size_t blk =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x >> 5U) + (threadIdx.x >> 5U);
+  if (blk >= blocks)
     return;
+  const float v = x[blk * 32 + lane];
+  float amax = fabsf(v);
+  for (int off = 16; off > 0; off >>= 1)
+    amax = fmaxf(amax, __shfl_xor(amax, off));
+  const float inv = amax > 0.0F ? 127.0F / amax : 0.0F;
+  q[blk * 32 + lane] = static_cast<std::int8_t>(__builtin_rintf(v * inv));
+  if (lane == 0)
+    d[blk] = amax * (1.0F / 127.0F);
+}
+
+// Slot tiles (16 slots each) one expert item may carry.
+constexpr int kExpertTiles = 4;
+
+// Routed expert products on 8-bit activations with the integer matrix
+// instruction. A wave takes 32 rows of one expert and up to kExpertTiles tiles
+// of 16 slots, 32 columns at a time: the lower lanes decode the first 16 rows,
+// the upper lanes the next 16, and each decoded tile is multiplied by every
+// slot tile. The integer sums are exact and are scaled by (weight block scale
+// * activation block scale) into float sums in column order, so a (slot, row)
+// result does not depend on how slots are grouped.
+//   kUp:  out[slot][row] = relu_sqr(up[expert][row] . x[token(slot)])
+//   else: out[slot][row] = down[expert][row] . x[slot]
+template <bool kUp>
+__global__ void ExpertWmmaKernel(const std::uint8_t* nib, const std::uint8_t* ex,
+                                 const int* item_expert, const int* item_tiles,
+                                 const int* item_slots, const std::int8_t* xq,
+                                 const float* xd, float* out, int used, int rows,
+                                 int cols, int stride) {
+  constexpr int kNB = kExpertTiles;
+  constexpr int kBK = 8;  // column blocks staged at a time
+  // The item's activations, staged once per block for its eight waves.
+  __shared__ I32x4 s_b[kBK][kNB * 16][2];
+  __shared__ float s_dx[kBK][kNB * 16];
+  __shared__ float s_dw[8][2][16];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int sub = lane & 15;
+  const int half = lane >> 4;
+  const int r0 = (static_cast<int>(blockIdx.x) * 8 + wave) * 32;
   const std::size_t item = blockIdx.y;
-  const std::size_t base = static_cast<std::size_t>(item_expert[item]) * rows + row;
-  const std::uint8_t* codes = nib + base * (cols / 2);
-  const std::uint8_t* exps = ex + base * (cols / 32);
-  const float* xs[NT];
-  int slots[NT];
-  float acc[NT];
-  for (int n = 0; n < NT; ++n) {
-    slots[n] = item_slots[item * NT + n];
-    xs[n] = x + static_cast<std::size_t>(kUp ? slots[n] / used : slots[n]) * cols;
-    acc[n] = 0.0F;
+  const int nt = item_tiles[item];
+  const int nb = cols / 32;
+  // Staging role: thread (slot, part) copies two column blocks (64 bytes).
+  const int st_slot = tid >> 2;
+  const int st_part = tid & 3;
+  const bool st_live = st_slot < nt * 16;
+  const int st_id = item_slots[item * (kNB * 16) + (st_live ? st_slot : 0)];
+  const std::size_t st_row = static_cast<std::size_t>(kUp ? st_id / used : st_id);
+  const std::int8_t* st_x = xq + st_row * cols;
+  const float* st_d = xd + st_row * nb;
+  int slots[kNB];
+  float acc[2][kNB][8];
+#pragma unroll
+  for (int n = 0; n < kNB; ++n) {
+    slots[n] = item_slots[(item * kNB + (n < nt ? n : 0)) * 16 + sub];
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+      acc[0][n][l] = 0.0F;
+      acc[1][n][l] = 0.0F;
+    }
   }
-  for (int b = 0; b < cols / 32; ++b) {
-    const std::uint32_t words[4] = {
-        Load32(codes + b * 16), Load32(codes + b * 16 + 4),
-        Load32(codes + b * 16 + 8), Load32(codes + b * 16 + 12)};
-    const float scale = E8m0Half(exps[b]);
-    float part[NT];
-    for (int n = 0; n < NT; ++n)
-      part[n] = 0.0F;
-    for (int q = 0; q < 8; ++q) {
-      const std::uint32_t word = words[((q >> 1) & 1) * 2 + (q & 1)] >> (q >= 4 ? 4 : 0);
-      const float w0 = Fp4Value(word & 15U);
-      const float w1 = Fp4Value((word >> 8U) & 15U);
-      const float w2 = Fp4Value((word >> 16U) & 15U);
-      const float w3 = Fp4Value((word >> 24U) & 15U);
-      for (int n = 0; n < NT; ++n) {
-        const float4 xv = *reinterpret_cast<const float4*>(xs[n] + b * 32 + q * 4);
-        float p = part[n];
-        p = __builtin_fmaf(w0, xv.x, p);
-        p = __builtin_fmaf(w1, xv.y, p);
-        p = __builtin_fmaf(w2, xv.z, p);
-        p = __builtin_fmaf(w3, xv.w, p);
-        part[n] = p;
+  const std::size_t base =
+      static_cast<std::size_t>(item_expert[item]) * rows + r0 + half * 16 + sub;
+  const std::uint8_t* codes = nib + base * stride;
+  const std::uint8_t* exps = ex + base * nb;
+  // The scale of row r of a tile sits at slot r / 2 (even r) or 8 + r / 2, so
+  // a lane reads the eight rows it accumulates as two float4.
+  const int dslot = (sub & 1) != 0 ? 8 + (sub >> 1) : (sub >> 1);
+  for (int kb0 = 0; kb0 < nb; kb0 += kBK) {
+    if (st_live) {
+      const int kb = kb0 + 2 * st_part;
+      I32x4 v[4];
+      __builtin_memcpy(v, st_x + kb * 32, 64);
+      s_b[2 * st_part][st_slot][0] = v[0];
+      s_b[2 * st_part][st_slot][1] = v[1];
+      s_b[2 * st_part + 1][st_slot][0] = v[2];
+      s_b[2 * st_part + 1][st_slot][1] = v[3];
+      s_dx[2 * st_part][st_slot] = st_d[kb];
+      s_dx[2 * st_part + 1][st_slot] = st_d[kb + 1];
+    }
+    __syncthreads();
+    for (int k = 0; k < kBK; ++k) {
+      const std::uint8_t* c = codes + (kb0 + k) * 16;
+      I32x4 a0[2];
+      I32x4 a1[2];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const std::uint32_t w = Load32(c + j * 4);
+        const int lo = static_cast<int>(Fp4Bytes(w & 0x0F0F0F0FU));
+        const int hi = static_cast<int>(Fp4Bytes((w >> 4U) & 0x0F0F0F0FU));
+        const int other_lo = __shfl_xor(lo, 16);
+        const int other_hi = __shfl_xor(hi, 16);
+        a0[0][j] = half != 0 ? other_lo : lo;
+        a0[1][j] = half != 0 ? lo : other_lo;
+        a1[0][j] = half != 0 ? other_hi : hi;
+        a1[1][j] = half != 0 ? hi : other_hi;
+      }
+      s_dw[wave][half][dslot] = E8m0Half(exps[kb0 + k]);
+      __builtin_amdgcn_wave_barrier();
+      float dw[2][8];
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+        const float4 lo = *reinterpret_cast<const float4*>(&s_dw[wave][i][half * 8]);
+        const float4 hi =
+            *reinterpret_cast<const float4*>(&s_dw[wave][i][half * 8 + 4]);
+        dw[i][0] = lo.x; dw[i][1] = lo.y; dw[i][2] = lo.z; dw[i][3] = lo.w;
+        dw[i][4] = hi.x; dw[i][5] = hi.y; dw[i][6] = hi.z; dw[i][7] = hi.w;
+      }
+#pragma unroll
+      for (int n = 0; n < kNB; ++n) {
+        if (n < nt) {
+          const I32x4 b0 = s_b[k][n * 16 + sub][0];
+          const I32x4 b1 = s_b[k][n * 16 + sub][1];
+          const float dx = s_dx[k][n * 16 + sub];
+#pragma unroll
+          for (int i = 0; i < 2; ++i) {
+            I32x8 sum{};
+            sum = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0[i], true, b0,
+                                                             sum, true);
+            sum = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1[i], true, b1,
+                                                             sum, true);
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+              acc[i][n][l] = __builtin_fmaf(
+                  dw[i][l] * dx, static_cast<float>(sum[l]), acc[i][n][l]);
+            }
+          }
+        }
+      }
+      __builtin_amdgcn_wave_barrier();
+    }
+    __syncthreads();
+  }
+#pragma unroll
+  for (int n = 0; n < kNB; ++n) {
+    if (n < nt) {
+#pragma unroll
+      for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+          const int row = r0 + i * 16 + 2 * l + half;
+          out[static_cast<std::size_t>(slots[n]) * rows + row] =
+              kUp ? ReluSqr(acc[i][n][l]) : acc[i][n][l];
+        }
       }
     }
-    for (int n = 0; n < NT; ++n)
-      acc[n] = __builtin_fmaf(part[n], scale, acc[n]);
-  }
-  for (int n = 0; n < NT; ++n) {
-    out[static_cast<std::size_t>(slots[n]) * rows + row] =
-        kUp ? ReluSqr(acc[n]) : acc[n];
   }
 }
 
@@ -702,14 +880,18 @@ Engine::Session::~Session() = default;
 // Stage timing, enabled by NANO_PROFILE=1: each mark synchronizes the device
 // and charges the time since the previous mark to one stage.
 enum Stage : int {
-  kStStream, kStGdnProj, kStGdnCore, kStGdnOut, kStAttnProj, kStAttnCore,
-  kStDense, kStRoute, kStLatentDown, kStLatentUp, kStExperts, kStShared, kStLogits, kStHost, kStCount
+  kStStream, kStGdnProj, kStGdnConv, kStGdnAB, kStGdnStep, kStGdnGate, kStGdnOut,
+  kStAttnProj, kStAttnScore, kStAttnSoft, kStAttnMix, kStDense, kStRoute,
+  kStLatentDown, kStLatentUp, kStExpGroup, kStExpUp, kStExpQuant, kStExpDown,
+  kStExpCombine, kStShared, kStLogits, kStHost, kStCount
 };
 const char* const kStageNames[kStCount] = {
-    "stream read/write", "gdn projections", "gdn recurrence", "gdn output",
-    "attention projections", "attention core", "dense ffn", "moe router",
-    "moe latent down", "moe latent up",
-    "moe experts", "moe shared expert", "logits", "host copies"};
+    "stream read/write", "gdn projections", "gdn conv+norm", "gdn alpha/beta",
+    "gdn recurrence", "gdn gate+norm", "gdn output", "attention projections",
+    "attention scores", "attention softmax", "attention mix", "dense ffn",
+    "moe router", "moe latent down", "moe latent up", "moe group slots",
+    "moe experts up", "moe quantize", "moe experts down", "moe combine",
+    "moe shared expert", "logits", "host copies"};
 
 struct Profile {
   bool on{std::getenv("NANO_PROFILE") != nullptr};
@@ -787,6 +969,7 @@ struct Engine::Impl {
   float* attn_q{nullptr};
   float* attn_out{nullptr};
   float* scores{nullptr};
+  float* attn_tot{nullptr};
   float* route_logits{nullptr};
   int* route_ids{nullptr};
   float* route_weights{nullptr};
@@ -800,10 +983,13 @@ struct Engine::Impl {
   int bpad{0};
   void* q8buf{nullptr};
   float* kv_tmp{nullptr};
+  std::int8_t* eq8{nullptr};  // expert activations, 8-bit
+  float* eqd{nullptr};        // their block scales
   int* item_expert{nullptr};
   int* item_slots{nullptr};
+  int* item_tiles{nullptr};
   mutable std::vector<int> host_ids, host_order, host_count, host_cursor,
-      host_item_expert, host_item_slots;
+      host_item_expert, host_item_tiles, host_item_slots;
   int* slot_identity{nullptr};
   float* logits{nullptr};
   std::size_t logits_rows{0};
@@ -958,15 +1144,23 @@ struct Engine::Impl {
     if (e.cols % 32 != 0)
       throw std::runtime_error("tensor " + name + ": row not block aligned");
     const std::size_t blocks = t.elements / 32;
-    const std::size_t per_expert = blocks / static_cast<std::size_t>(e.count);
-    std::vector<std::uint8_t> nib(blocks * 16);
+    const std::size_t per_row = static_cast<std::size_t>(e.cols) / 32;
+    const std::size_t n_rows = blocks / per_row;
+    // Rows a multiple of 1 KiB long would all fall into the same cache sets
+    // when a wave reads 32 of them side by side, so they are spaced out.
+    e.stride = e.cols / 2 + ((e.cols / 2) % 1024 == 0 ? kExpertRowPad : 0);
+    std::vector<std::uint8_t> nib(n_rows * static_cast<std::size_t>(e.stride));
     std::vector<std::uint8_t> ex(blocks);
     const auto* raw = static_cast<const std::uint8_t*>(t.data);
+    const std::size_t rows_per_expert = static_cast<std::size_t>(e.rows);
     ParallelFor(static_cast<std::size_t>(e.count), [&](std::size_t expert) {
-      for (std::size_t b = expert * per_expert; b < (expert + 1) * per_expert; ++b) {
-        const std::uint8_t* block = raw + b * kMxfp4BlockBytes;
-        ex[b] = block[0];
-        std::memcpy(nib.data() + b * 16, block + 1, 16);
+      for (std::size_t r = expert * rows_per_expert; r < (expert + 1) * rows_per_expert; ++r) {
+        for (std::size_t k = 0; k < per_row; ++k) {
+          const std::size_t b = r * per_row + k;
+          const std::uint8_t* block = raw + b * kMxfp4BlockBytes;
+          ex[b] = block[0];
+          std::memcpy(nib.data() + r * e.stride + k * 16, block + 1, 16);
+        }
       }
     });
     e.nib = Upload(nib);
@@ -996,7 +1190,7 @@ struct Engine::Impl {
           "1.." + std::to_string(c.indexer_top_k));
     }
     if (streams > 8 || key != 128 || value != 64 || head_width != kWideBlock ||
-        c.value_length != c.key_length || experts > 1024 || used > 32 ||
+        c.value_length != c.key_length || heads > 16 || experts > 1024 || used > 32 ||
         c.router_bias_space != "score" || c.expert_gating_func != 2 ||
         latent % 32 != 0 || width % 32 != 0) {
       throw std::runtime_error("model dimensions are outside the engine's kernels");
@@ -1062,7 +1256,9 @@ struct Engine::Impl {
         expert_hidden = std::max(expert_hidden, l.up_exps.rows);
         if (l.up_exps.cols != latent || l.down_exps.rows != latent ||
             l.down_exps.cols != l.up_exps.rows || l.up_exps.count != experts ||
-            l.up_exps.cols / 32 > 32 || l.down_exps.cols / 32 > 128) {
+            l.up_exps.cols / 32 > 32 || l.down_exps.cols / 32 > 128 ||
+            l.up_exps.rows % 256 != 0 || l.down_exps.rows % 256 != 0 ||
+            l.up_exps.cols % 256 != 0 || l.down_exps.cols % 256 != 0) {
           throw std::runtime_error("layer " + std::to_string(il) +
                                    ": expert shape is outside the kernels");
         }
@@ -1101,6 +1297,7 @@ struct Engine::Impl {
     attn_q = Alloc<float>(chunk * heads * head_width);
     attn_out = Alloc<float>(chunk * heads * head_width);
     scores = Alloc<float>(chunk * heads * options.max_context);
+    attn_tot = Alloc<float>(chunk * heads);
     route_logits = Alloc<float>(chunk * experts);
     route_ids = Alloc<int>(chunk * used);
     route_weights = Alloc<float>(chunk * used);
@@ -1111,8 +1308,14 @@ struct Engine::Impl {
     q8buf = Alloc<std::uint8_t>(
         ::gufo::hip::QuantizedActivationBytes(chunk, wide) + 4096);
     kv_tmp = Alloc<float>(2 * chunk * head_width);
-    item_expert = Alloc<int>(chunk * used);
-    item_slots = Alloc<int>(chunk * used * kItem);
+    {
+      const std::size_t per_slot = static_cast<std::size_t>(std::max(expert_hidden, latent));
+      eq8 = Alloc<std::int8_t>(chunk * used * per_slot);
+      eqd = Alloc<float>(chunk * used * per_slot / 32);
+    }
+    item_expert = Alloc<int>(chunk * used + experts);
+    item_tiles = Alloc<int>(chunk * used + experts);
+    item_slots = Alloc<int>(chunk * used + static_cast<std::size_t>(experts) * kExpertTiles * 16);
     {
       std::vector<int> ids(chunk * used);
       for (std::size_t i = 0; i < ids.size(); ++i)
@@ -1225,18 +1428,22 @@ struct Engine::Impl {
     hipLaunchKernelGGL(L2NormKernel,
                        dim3(static_cast<unsigned>(n_tokens * vectors)), dim3(128),
                        0, nullptr, wide_b, channels, vectors, key, 1e-6F);
-    Gemm(l.beta, cur, width, beta, updates * groups, n_tokens);
-    Gemm(l.alpha, cur, width, alpha, groups, n_tokens);
+    prof.Mark(kStGdnConv);
+    // `cur` is still the input quantized last on the batched path.
+    Mul(l.beta, cur, beta, n_tokens, false);
+    Mul(l.alpha, cur, alpha, n_tokens, false);
+    prof.Mark(kStGdnAB);
     hipLaunchKernelGGL(DeltaStepKernel,
                        dim3(Blocks(static_cast<std::size_t>(groups) * value * 4, 256)),
                        dim3(256), 0, nullptr, wide_b, beta, alpha, l.ssm_dt,
                        l.ssm_a, st.delta[il], delta_out, n_tokens, channels,
                        groups, value, updates);
+    prof.Mark(kStGdnStep);
     hipLaunchKernelGGL(DeltaGateKernel,
                        dim3(static_cast<unsigned>(n_tokens * groups)), dim3(64), 0,
                        nullptr, delta_out, gate, l.ssm_norm,
                        config.rms_norm_epsilon, groups, value);
-    prof.Mark(kStGdnCore);
+    prof.Mark(kStGdnGate);
     Mul(l.wo, delta_out, update, n_tokens, true);
     prof.Mark(kStGdnOut);
   }
@@ -1263,23 +1470,33 @@ struct Engine::Impl {
       Mul(l.wv, cur, values, n_tokens, false);
     }
     prof.Mark(kStAttnProj);
-    hipLaunchKernelGGL(AttentionKernel,
+    const int stride = static_cast<int>(options.max_context);
+    const float scale = 1.0F / std::sqrt(static_cast<float>(head_width));
+    hipLaunchKernelGGL(AttnScoreKernel,
+                       dim3(Blocks(static_cast<std::size_t>(past + n_tokens), 8),
+                            static_cast<unsigned>(n_tokens)),
+                       dim3(256), 0, nullptr, attn_q, st.keys[il], scores, stride,
+                       past, heads, scale);
+    prof.Mark(kStAttnScore);
+    hipLaunchKernelGGL(AttnSoftmaxKernel,
                        dim3(static_cast<unsigned>(heads),
                             static_cast<unsigned>(n_tokens)),
-                       dim3(kWideBlock), 0, nullptr, attn_q, st.keys[il],
-                       st.values[il], scores,
-                       static_cast<int>(options.max_context), attn_out, past,
-                       heads, head_width,
-                       1.0F / std::sqrt(static_cast<float>(head_width)));
-    prof.Mark(kStAttnCore);
+                       dim3(kWideBlock), 0, nullptr, scores, stride, attn_tot, past,
+                       heads);
+    prof.Mark(kStAttnSoft);
+    hipLaunchKernelGGL(AttnMixKernel, dim3(static_cast<unsigned>(n_tokens)),
+                       dim3(kWideBlock), 0, nullptr, scores, stride, attn_tot,
+                       st.values[il], attn_out, past, heads);
+    prof.Mark(kStAttnMix);
     Mul(l.wo, attn_out, update, n_tokens, true);
     prof.Mark(kStAttnProj);
   }
 
-  // Groups the chunk's slots by expert into items of `size` slots, so one read
-  // of an expert's weights serves several tokens; a short item repeats its
-  // first slot. Returns the item count.
-  int GroupSlots(int n_tokens, int size) const {
+  // Groups the chunk's slots by expert into items of up to kExpertTiles tiles
+  // of 16 slots, so one read of an expert's weights serves many tokens; a
+  // short tile repeats the item's first slot. Returns the item count.
+  int GroupSlots(int n_tokens) const {
+    constexpr int kCap = kExpertTiles * 16;
     const std::size_t slots = static_cast<std::size_t>(n_tokens) * used;
     host_ids.resize(slots);
     NANO_HIP(hipMemcpy(host_ids.data(), route_ids, slots * sizeof(int),
@@ -1296,35 +1513,26 @@ struct Engine::Impl {
           static_cast<int>(i);
     }
     host_item_expert.clear();
+    host_item_tiles.clear();
     host_item_slots.clear();
     for (int e = 0; e < experts; ++e) {
-      for (int at = host_count[e]; at < host_count[e + 1]; at += size) {
+      for (int at = host_count[e]; at < host_count[e + 1]; at += kCap) {
+        const int have = std::min(kCap, host_count[e + 1] - at);
         host_item_expert.push_back(e);
-        for (int n = 0; n < size; ++n) {
-          const int index = at + n < host_count[e + 1] ? at + n : at;
+        host_item_tiles.push_back((have + 15) / 16);
+        for (int n = 0; n < kCap; ++n) {
+          const int index = n < have ? at + n : at;
           host_item_slots.push_back(host_order[static_cast<std::size_t>(index)]);
         }
       }
     }
     NANO_HIP(hipMemcpy(item_expert, host_item_expert.data(),
                        host_item_expert.size() * sizeof(int), hipMemcpyHostToDevice));
+    NANO_HIP(hipMemcpy(item_tiles, host_item_tiles.data(),
+                       host_item_tiles.size() * sizeof(int), hipMemcpyHostToDevice));
     NANO_HIP(hipMemcpy(item_slots, host_item_slots.data(),
                        host_item_slots.size() * sizeof(int), hipMemcpyHostToDevice));
     return static_cast<int>(host_item_expert.size());
-  }
-
-  // Slots per expert item on the batched path. The row kernel's time follows
-  // the item count more than the slots per item, so items are large.
-  static constexpr int kItem = 32;
-  template <int NT>
-  void ExpertItems(const LayerWeights& l, int n_tokens, int hidden) const {
-    const auto items = static_cast<unsigned>(GroupSlots(n_tokens, NT));
-    ExpertRowsKernel<NT, true><<<dim3(Blocks(hidden, 256), items), dim3(256)>>>(
-        l.up_exps.nib, l.up_exps.ex, item_expert, item_slots, latent_in, expert_h,
-        used, hidden, latent);
-    ExpertRowsKernel<NT, false><<<dim3(Blocks(latent, 256), items), dim3(256)>>>(
-        l.down_exps.nib, l.down_exps.ex, item_expert, item_slots, expert_h,
-        expert_part, used, latent, hidden);
   }
 
   void Moe(const LayerWeights& l, int n_tokens) const {
@@ -1339,29 +1547,38 @@ struct Engine::Impl {
     prof.Mark(kStLatentDown);
     const int hidden = l.up_exps.rows;
     if (batched) {
-      // Fewer slots per expert make large items mostly padding.
-      const int slots = n_tokens * used;
-      if (slots < 2 * experts) {
-        ExpertItems<2>(l, n_tokens, hidden);
-      } else if (slots < 8 * experts) {
-        ExpertItems<8>(l, n_tokens, hidden);
-      } else {
-        ExpertItems<kItem>(l, n_tokens, hidden);
-      }
+      const auto items = static_cast<unsigned>(GroupSlots(n_tokens));
+      prof.Mark(kStExpGroup);
+      const std::size_t slots = static_cast<std::size_t>(n_tokens) * used;
+      const std::size_t in_blocks = static_cast<std::size_t>(n_tokens) * (latent / 32);
+      hipLaunchKernelGGL(QuantRowsKernel, dim3(Blocks(in_blocks, 8)), dim3(256), 0,
+                         nullptr, latent_in, eq8, eqd, in_blocks);
+      ExpertWmmaKernel<true><<<dim3(Blocks(hidden, 256), items), dim3(256)>>>(
+          l.up_exps.nib, l.up_exps.ex, item_expert, item_tiles, item_slots, eq8,
+          eqd, expert_h, used, hidden, latent, l.up_exps.stride);
+      prof.Mark(kStExpUp);
+      const std::size_t h_blocks = slots * (hidden / 32);
+      hipLaunchKernelGGL(QuantRowsKernel, dim3(Blocks(h_blocks, 8)), dim3(256), 0,
+                         nullptr, expert_h, eq8, eqd, h_blocks);
+      prof.Mark(kStExpQuant);
+      ExpertWmmaKernel<false><<<dim3(Blocks(latent, 256), items), dim3(256)>>>(
+          l.down_exps.nib, l.down_exps.ex, item_expert, item_tiles, item_slots, eq8,
+          eqd, expert_part, used, latent, hidden, l.down_exps.stride);
+      prof.Mark(kStExpDown);
     } else {
       const auto slots = static_cast<unsigned>(n_tokens * used);
       ExpertKernel<1, true><<<dim3(Blocks(hidden, 32), slots), dim3(256)>>>(
           l.up_exps.nib, l.up_exps.ex, route_ids, slot_identity, latent_in,
-          expert_h, used, hidden, latent);
+          expert_h, used, hidden, latent, l.up_exps.stride);
       ExpertKernel<1, false><<<dim3(Blocks(latent, 8), slots), dim3(256)>>>(
           l.down_exps.nib, l.down_exps.ex, route_ids, slot_identity, expert_h,
-          expert_part, used, latent, hidden);
+          expert_part, used, latent, hidden, l.down_exps.stride);
     }
     hipLaunchKernelGGL(ExpertCombineKernel, dim3(static_cast<unsigned>(n_tokens)),
                        dim3(kWideBlock), 0, nullptr, expert_part, route_weights,
                        l.routed_norm, config.rms_norm_epsilon, latent_out, used,
                        latent);
-    prof.Mark(kStExperts);
+    prof.Mark(kStExpCombine);
     Mul(l.latent_up, latent_out, update, n_tokens, true);
     prof.Mark(kStLatentUp);
     // Shared full-width expert.
