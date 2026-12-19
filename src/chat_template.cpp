@@ -400,7 +400,10 @@ std::vector<std::int32_t> ChatTemplate::Render(
       case ChatRole::kUser:
         if (first_user) {
           first_user = false;
-          if (!request.tools.empty()) {
+          // tool_choice "none": the tools are left out, so the prompt holds no
+          // [AVAILABLE_TOOLS] and the runner bars [TOOL_CALLS].
+          if (!request.tools.empty() &&
+              request.tool_choice != ext::ChatRequest::ToolChoice::kNone) {
             out.push_back(tools_);
             plain(ToolListJson(request.tools));
             out.push_back(tools_end_);

@@ -224,6 +224,9 @@ class NanoSlot final : public cache::Slot {
     bool tools_seen{false};
     bool think_open{false};
   } track;
+  /// The last two bytes of ordinary text this request generated (SelectNext
+  /// keeps U+E000 out of it).
+  std::array<unsigned char, 2> tail{0, 0};
   /// The current request's images (SetPromptContext); null without any.
   std::shared_ptr<const NanoPromptContext> prompt;
 
@@ -766,6 +769,17 @@ class NanoRunner final : public g::HipTextModelRunner {
       if (tokenizer_.IsControl(t) && t != tokenizer_.eos_id() && t != think_ &&
           t != think_close_ && t != tool_calls_ && t != tool_args_)
         never_generated_.push_back(t);
+      // Ordinary tokens that could write U+E000 (EE 80 80), alone or with
+      // the bytes before them: see SelectNext.
+      if (!tokenizer_.IsControl(t)) {
+        const std::string_view piece = tokenizer_.Piece(t, false);
+        if (piece.find(kSentinel) != std::string_view::npos)
+          sentinel_whole_.push_back(t);
+        if (piece.starts_with("\x80"))
+          sentinel_after2_.push_back(t);
+        if (piece.starts_with("\x80\x80"))
+          sentinel_after1_.push_back(t);
+      }
     }
   }
 
@@ -829,10 +843,10 @@ class NanoRunner final : public g::HipTextModelRunner {
     return std::string(text::kToolDialectId);
   }
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
-    return text::ReasoningTags();
+    return text::ReasoningTags(kStreamedThinkOpen, kStreamedThinkClose);
   }
   [[nodiscard]] ReasoningMarkup ReasoningDelimiters() const override {
-    return text::ReasoningDelimiters();
+    return text::ReasoningDelimiters(kStreamedThinkOpen, kStreamedThinkClose);
   }
   [[nodiscard]] std::uint32_t VocabularySize() const override {
     return static_cast<std::uint32_t>(tokenizer_.size());
@@ -842,6 +856,18 @@ class NanoRunner final : public g::HipTextModelRunner {
   // the host also tokenizes the reasoning tags this way.
   [[nodiscard]] std::vector<g::TextRunnerToken> Tokenize(
       std::string_view text) const override {
+    // The streamed spellings (runner.hpp) map back to their tokens.
+    if (text.find(kSentinel) != std::string_view::npos) {
+      std::string plain(text);
+      for (std::size_t at = 0;
+           (at = plain.find(kStreamedToolCalls, at)) != std::string::npos;)
+        plain.replace(at, kStreamedToolCalls.size(), text::kToolCallsOpen);
+      for (std::size_t at = 0;
+           (at = plain.find(kSentinel, at)) != std::string::npos;)
+        plain.erase(at, kSentinel.size());
+      const auto ids = tokenizer_.Tokenize(plain, false, true);
+      return {ids.begin(), ids.end()};
+    }
     const auto ids = tokenizer_.Tokenize(text, false, true);
     return {ids.begin(), ids.end()};
   }
@@ -955,6 +981,7 @@ class NanoRunner final : public g::HipTextModelRunner {
       throw std::invalid_argument("model does not support this prompt context");
     NanoSlot& slot = Require(state).slot();
     slot.call = {};
+    slot.tail = {0, 0};
     slot.prompt = c != nullptr
                       ? std::static_pointer_cast<const NanoPromptContext>(context)
                       : nullptr;
@@ -1092,6 +1119,16 @@ class NanoRunner final : public g::HipTextModelRunner {
         bar(think_);
       if (!slot.track.think_open || in_call)
         bar(think_close_);
+      // U+E000 marks the streamed control spellings (runner.hpp); ordinary
+      // text never writes it, so a quoted "[THINK]" stays text.
+      for (const std::int32_t id : sentinel_whole_)
+        bar(id);
+      if (slot.tail[1] == 0xEE)
+        for (const std::int32_t id : sentinel_after1_)
+          bar(id);
+      if (slot.tail[0] == 0xEE && slot.tail[1] == 0x80)
+        for (const std::int32_t id : sentinel_after2_)
+          bar(id);
     }
     const auto token = SelectToken(*row, sampler);
     const bool stop = state.stop_at_eos() &&
@@ -1134,6 +1171,12 @@ class NanoRunner final : public g::HipTextModelRunner {
       before_close = slot.logits;
     TrackCall(slot.call, static_cast<std::int32_t>(token));
     Track(slot.track, static_cast<std::int32_t>(token));
+    if (tokenizer_.IsControl(static_cast<std::int32_t>(token))) {
+      slot.tail = {0, 0};
+    } else {
+      for (const char c : tokenizer_.Piece(static_cast<std::int32_t>(token), false))
+        slot.tail = {slot.tail[1], static_cast<unsigned char>(c)};
+    }
     // The row is reused: the pass overwrites all of it.
     std::vector<float> logits = std::move(slot.logits);
     slot.logits.clear();
@@ -1230,6 +1273,10 @@ class NanoRunner final : public g::HipTextModelRunner {
   [[nodiscard]] std::string PieceOf(std::int32_t id) const {
     if (id == tool_calls_)
       return std::string(kStreamedToolCalls);
+    if (id == think_)
+      return std::string(kStreamedThinkOpen);
+    if (id == think_close_)
+      return std::string(kStreamedThinkClose);
     if (id < 0 || static_cast<std::size_t>(id) >= tokenizer_.size())
       return {};
     return std::string(tokenizer_.Piece(id, true));
@@ -1321,6 +1368,8 @@ class NanoRunner final : public g::HipTextModelRunner {
   std::int32_t inst_{-1};
   std::int32_t inst_close_{-1};
   std::vector<std::int32_t> never_generated_;
+  /// Ordinary tokens holding U+E000, starting with 80 80, starting with 80.
+  std::vector<std::int32_t> sentinel_whole_, sentinel_after1_, sentinel_after2_;
   // NANO_FREE_CONTROL=1 leaves every control token selectable, to show what
   // the bar in SelectNext removes.
   bool guard_control_{std::getenv("NANO_FREE_CONTROL") == nullptr};

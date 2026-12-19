@@ -289,12 +289,14 @@ std::vector<RawCall> ScanRaw(std::string_view text,
 
 }  // namespace
 
-ext::ReasoningTags ReasoningTags() {
-  return {kThinkOpen, kThinkClose, {kThinkClose}};
+ext::ReasoningTags ReasoningTags(std::string_view open,
+                                 std::string_view close) {
+  return {open, close, {close}};
 }
 
-ext::ReasoningMarkup ReasoningDelimiters() {
-  return {std::string(kThinkOpen), std::string(kThinkClose), /*repeats=*/true};
+ext::ReasoningMarkup ReasoningDelimiters(std::string_view open,
+                                         std::string_view close) {
+  return {std::string(open), std::string(close), /*repeats=*/true};
 }
 
 void ScanToolCalls(std::string_view text,

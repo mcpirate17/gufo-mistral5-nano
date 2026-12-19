@@ -35,9 +35,11 @@ inline constexpr std::string_view kToolDialectId = "mistral5-nano";
 
 /// Control tokens of the reasoning block, for TextModelRunner::
 /// ReasoningBudgetTags().
-[[nodiscard]] ext::ReasoningTags ReasoningTags();
+[[nodiscard]] ext::ReasoningTags ReasoningTags(
+    std::string_view open = kThinkOpen, std::string_view close = kThinkClose);
 /// Literal reasoning framing, for TextModelRunner::ReasoningDelimiters().
-[[nodiscard]] ext::ReasoningMarkup ReasoningDelimiters();
+[[nodiscard]] ext::ReasoningMarkup ReasoningDelimiters(
+    std::string_view open = kThinkOpen, std::string_view close = kThinkClose);
 
 /// ext::ToolDialect::scan_tool_calls for `MARKER name [ARGS] {json}` calls.
 /// `text` starts at the first marker. Appends every call in order and the
