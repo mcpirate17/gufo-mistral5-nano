@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
   }
   nano::EngineOptions options;
   options.verbose = true;
-  options.chunk_tokens = 64;
+  options.chunk_tokens = 512;
   const auto engine = nano::Engine::Create(*layout, options, &error);
   if (!engine) {
     std::fprintf(stderr, "engine failed: %s\n", error.c_str());
@@ -198,6 +198,103 @@ int main(int argc, char** argv) {
     };
     consistency(7, "chunks of 7");
     consistency(1, "token by token");
+
+    // The batched path: quantized activations, so it is compared with the
+    // reference at a looser tolerance, and it must not depend on chunking.
+    double worst_batched = 0;
+    const nano::LayerObserver batched_observer =
+        [&](int layer, std::size_t first, std::size_t count,
+            std::span<const float> streams) {
+          if (first != 0 || count != T)
+            return;
+          const auto ref =
+              ReadFloats(ref_dir + "/l_out-" + std::to_string(layer) + ".bin");
+          if (ref.size() != T * S * E)
+            return;
+          Diff a;
+          for (std::size_t i = 0; i < ref.size(); ++i) {
+            a.max_abs = std::max<double>(a.max_abs, std::fabs(streams[i] - ref[i]));
+            a.ref_max = std::max<double>(a.ref_max, std::fabs(ref[i]));
+          }
+          worst_batched = std::max(worst_batched, a.rel());
+          if (layer % 8 == 7 || layer + 1 == static_cast<int>(L))
+            std::printf("batched layer %2d vs reference %.2e\n", layer, a.rel());
+        };
+    engine->Reset(*session);
+    std::vector<float> batched;
+    engine->Forward(*session, tokens, true, &batched, &batched_observer,
+                    nano::Engine::Path::kBatched);
+    {
+      const auto ref = ReadFloats(ref_dir + "/logits.bin");
+      double max_abs = 0;
+      std::size_t agree = 0;
+      std::size_t agree_exact = 0;
+      for (std::size_t t = 0; t < T; ++t) {
+        const std::size_t mine = Argmax(batched.data() + t * V, V);
+        agree_exact += mine == Argmax(full.data() + t * V, V);
+        if (ref.size() == T * V) {
+          agree += mine == Argmax(ref.data() + t * V, V);
+          for (std::size_t i = 0; i < V; ++i) {
+            max_abs = std::max<double>(
+                max_abs, std::fabs(batched[t * V + i] - ref[t * V + i]));
+          }
+        }
+      }
+      std::printf("batched: worst layer vs reference %.2e, logits max abs diff "
+                  "%.3e, argmax agreement %zu/%zu (vs exact path %zu/%zu)\n",
+                  worst_batched, max_abs, agree, T, agree_exact, T);
+      if (agree_exact + 3 < T)
+        ++failures;
+    }
+    const float* batched_last = batched.data() + (T - 1) * V;
+    const auto batched_consistency = [&](std::size_t step, const char* name) {
+      engine->Reset(*session);
+      std::vector<float> row;
+      for (std::size_t at = 0; at < T; at += step) {
+        const std::size_t n = std::min(step, T - at);
+        engine->Forward(*session, std::span(tokens).subspan(at, n), false, &row,
+                        nullptr, nano::Engine::Path::kBatched);
+      }
+      double max_abs = 0;
+      for (std::size_t i = 0; i < V; ++i)
+        max_abs = std::max<double>(max_abs, std::fabs(row[i] - batched_last[i]));
+      std::printf("batched %s: last-row max abs diff %.3e (%s)\n", name, max_abs,
+                  max_abs == 0 ? "bit-identical" : "NOT bit-identical");
+      if (max_abs != 0)
+        ++failures;
+    };
+    batched_consistency(7, "chunks of 7");
+    batched_consistency(40, "chunks of 40");
+    batched_consistency(1, "token by token");
+
+    // A longer sequence, so the batched path meets every expert item size
+    // (chosen by chunk length) and more than one padded batch.
+    {
+      std::vector<std::uint32_t> longer(600);
+      for (std::size_t i = 0; i < longer.size(); ++i)
+        longer[i] = tokens[(i * 7 + i / T) % T];
+      std::vector<float> first;
+      for (const std::size_t step : {std::size_t{600}, std::size_t{200}, std::size_t{7}}) {
+        engine->Reset(*session);
+        std::vector<float> row;
+        for (std::size_t at = 0; at < longer.size(); at += step) {
+          const std::size_t n = std::min(step, longer.size() - at);
+          engine->Forward(*session, std::span(longer).subspan(at, n), false, &row,
+                          nullptr, nano::Engine::Path::kBatched);
+        }
+        if (first.empty()) {
+          first = row;
+          continue;
+        }
+        double max_abs = 0;
+        for (std::size_t i = 0; i < V; ++i)
+          max_abs = std::max<double>(max_abs, std::fabs(row[i] - first[i]));
+        std::printf("batched 600 tokens, chunks of %zu: last-row max abs diff %.3e (%s)\n",
+                    step, max_abs, max_abs == 0 ? "bit-identical" : "NOT bit-identical");
+        if (max_abs != 0)
+          ++failures;
+      }
+    }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "forward failed: %s\n", e.what());
     return 1;

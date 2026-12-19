@@ -52,7 +52,7 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       one-pass last row exactly. Against llama.cpp's CPU dump it shows the same gap as the
       NumPy forward (44/46). `gufo prompt` and `gufo bench` run on it through drivers
       (`src/drivers.cpp`): decode 23 tok/s, prompt 44-46 tok/s on the dense-Q4K file, both
-      below llama.cpp (37 and 540). Limits: contexts up to 2048 tokens (no indexer; larger
+      below llama.cpp (37 and 540); see M5 and M6 for the current numbers. Limits: contexts up to 2048 tokens (no indexer; larger
       is refused), no MTP layer, no vision, one session at a time in the drivers, and the
       indexer's `layer_norm_epsilon` use was read in llama.cpp's source, not exercised.
 - [~] M4 runner contract: tokenizer, raw-prompt bench (`gufo bench`), state for one session.
@@ -70,8 +70,32 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       driver. Not done: the serving runner (`create` is null): its
       `Tokenize`/`RenderAndTokenize`/`Decode`, `ReasoningBudgetTags` and the cache adapter
       it must bind (M8), so `gufo serve` and `gufo chat` do not work yet.
-- [ ] M5 batched prefill (WMMA GEMM, batched G recurrence, batched MoE). Target 3000 tok/s.
-- [ ] M6 decode tuning (fused GEMV, expert kernels). Target above 45 tok/s.
+- [~] M5 batched prefill. Target 3000 tok/s; measured 352 tok/s at 512 tokens and 295 at
+      2048 (`gufo bench`, dense-Q4K file; llama.cpp about 540), up from 44-46. Done:
+      `Engine::Path::kBatched` quantizes activations to 8 bits per 32-value block and runs
+      Gufo's WMMA GEMM (`gufo::qwen_family`, experimental) on the Q4_K/Q6_K/Q8_0 matrices
+      over batches padded to 128 tokens; routed experts are grouped by expert on the host
+      and multiplied in float, one lane per output row; the delta rule keeps its state in
+      registers. The batched path differs from the exact one by the activation
+      quantization: on the 46-token prompt the worst layer is 5.8e-2 from the NumPy
+      forward (relative to the layer's largest value), logits within 2.6, top-1 45/46,
+      which is llama.cpp's range. It is bit-identical under chunking (46 tokens in chunks
+      of 7, 40 and 1; 600 tokens in chunks of 600, 200 and 7, which covers the three
+      expert item sizes). Remaining time at 2048 tokens: routed experts 43% (float; an
+      8-bit WMMA route for MXFP4 is not written), attention core 34% (one block per head
+      and token, scanning all keys), delta recurrence 11%. The quantized matrices
+      together are under 10%.
+- [~] M6 decode tuning. Target above 45 tok/s; measured 38.8 tok/s (128 tokens) and 37.7
+      (600), up from 23 and level with llama.cpp's 37.2. Done: quantized matrices stay in
+      their GGUF blocks (less memory per token than the unpacked layouts, and the output
+      head went from 7.8 to 2.8 ms) and use Gufo's wave-per-row quantized GEMV; q, k and v
+      of a delta-net layer are one stacked matrix; float matrices and the MXFP4 experts
+      have wave-per-row kernels. Not done: fusing the small per-layer kernels (stream
+      reads and writes, convolution, norms: about 4 ms of 26 per token are launches of
+      tiny kernels), a faster expert kernel (6.9 ms per token), a HIP graph for the token
+      step. Decoding stays on the exact path, still within 2.5e-6 per layer of the NumPy
+      forward. `NANO_PROFILE=1` prints the per-stage split (it synchronizes after every
+      stage, which costs about 10%).
 - [~] M7 chat template, tool dialect, reasoning tags, sampling defaults; `gufo serve`.
       Chat rendering done (`src/chat_template.{hpp,cpp}`): a `ChatRequest` straight to ids
       (system/developer, user, assistant with thoughts and tool calls, tool results, tool

@@ -162,7 +162,7 @@ int RunPrompt(const ext::TextPromptOptions& opt, const core::GgufReader& reader,
     return 1;
   }
   Loaded model;
-  if (!Load(reader, opt.max_context, 128, opt.verbose, &model)) {
+  if (!Load(reader, opt.max_context, 1024, opt.verbose, &model)) {
     PrintModelLoadTime(load_start, false);
     return 1;
   }
@@ -209,7 +209,8 @@ int RunPrompt(const ext::TextPromptOptions& opt, const core::GgufReader& reader,
     auto session = model.engine->NewSession();
     std::vector<float> logits;
     const auto prefill_start = Clock::now();
-    model.engine->Forward(*session, ToUnsigned(prompt), false, &logits);
+    model.engine->Forward(*session, ToUnsigned(prompt), false, &logits, nullptr,
+                          Engine::Path::kBatched);
     const double prefill_seconds = Seconds(prefill_start);
 
     const std::vector<sampling::TokenId> history(prompt.begin(), prompt.end());
@@ -271,7 +272,7 @@ int RunBenchmark(const ext::TextBenchOptions& options,
     }
   }
   Loaded model;
-  if (!Load(*reader, options.max_context, 256, options.verbose, &model)) {
+  if (!Load(*reader, options.max_context, 1024, options.verbose, &model)) {
     PrintModelLoadTime(load_start, false);
     return 1;
   }
@@ -341,12 +342,12 @@ int RunBenchmark(const ext::TextBenchOptions& options,
           model.engine->Reset(*session);
           if (depth > 0) {
             model.engine->Forward(*session, std::span(tokens).first(depth), false,
-                                  &logits);
+                                  &logits, nullptr, Engine::Path::kBatched);
           }
           const auto start = Clock::now();
           model.engine->Forward(*session,
                                 std::span(tokens).subspan(depth, n_prompt), false,
-                                &logits);
+                                &logits, nullptr, Engine::Path::kBatched);
           runs.push_back(static_cast<double>(n_prompt) / Seconds(start));
         }
         print(name("pp", n_prompt, depth), Stats(runs));
@@ -365,7 +366,7 @@ int RunBenchmark(const ext::TextBenchOptions& options,
         for (std::size_t r = 0; r < repetitions; ++r) {
           model.engine->Reset(*session);
           model.engine->Forward(*session, std::span(tokens).first(prefix), false,
-                                &logits);
+                                &logits, nullptr, Engine::Path::kBatched);
           const std::vector<sampling::TokenId> history(
               tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(prefix));
           sampling::SamplerState sampler(options.sampling, history);

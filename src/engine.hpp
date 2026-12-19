@@ -28,9 +28,10 @@ using LayerObserver = std::function<void(
     int layer, std::size_t first_token, std::size_t tokens,
     std::span<const float> streams)>;
 
-/// The reference GPU engine: weights on the device and one plain forward pass
-/// that serves both prompt processing and token-by-token decoding. Written for
-/// agreement with tools/reference/nano_ref.py, not for speed.
+/// The GPU engine: weights on the device and one forward pass that serves both
+/// prompt processing and token-by-token decoding. Path::kExact agrees with
+/// tools/reference/nano_ref.py to float rounding; Path::kBatched trades that
+/// for speed on prompts.
 class Engine {
 public:
   struct Impl;
@@ -50,6 +51,17 @@ public:
       std::string* error);
   ~Engine();
 
+  /// How a forward pass multiplies by the quantized matrices.
+  enum class Path {
+    /// Float activations throughout; follows tools/reference/nano_ref.py to
+    /// float rounding. Used for decoding.
+    kExact,
+    /// Activations quantized to 8 bits per 32-value block and multiplied in
+    /// batches of 128 tokens (the batch is padded). A token's result does not
+    /// depend on the chunking, but differs from kExact by the quantization.
+    kBatched,
+  };
+
   [[nodiscard]] std::unique_ptr<Session> NewSession() const;
   void Reset(Session& session) const;
   [[nodiscard]] std::size_t Position(const Session& session) const;
@@ -59,7 +71,8 @@ public:
   /// on a device failure, a token outside the vocabulary or a full context.
   void Forward(Session& session, std::span<const std::uint32_t> tokens,
                bool all_logits, std::vector<float>* logits,
-               const LayerObserver* observer = nullptr) const;
+               const LayerObserver* observer = nullptr,
+               Path path = Path::kExact) const;
 
   [[nodiscard]] const NanoConfig& config() const;
   [[nodiscard]] std::uint32_t max_context() const;
