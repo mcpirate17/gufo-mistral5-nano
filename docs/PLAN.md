@@ -97,25 +97,69 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       chunk is about 0.1 ms of that), delta-net projections 14%, delta recurrence 9%,
       attention 9%, shared expert 6%, stream steps 5%, router 5%. Not done: a recurrence that stages a token's keys in shared
       memory; cheaper MXFP4 decode (negative zero removed at upload, upper lanes unused).
-- [~] M6 decode tuning. Target above 45 tok/s; measured 43.5 tok/s (128 tokens) and 42.6
-      (600) after M8 (42.7 and 41.5 before it; prompt 765 ± 49 at 512 tokens, 1033 at
-      2048), up from 38.8 and 37.7; llama.cpp gives 37.2. Done: quantized matrices stay in
-      their GGUF blocks and use Gufo's wave-per-row quantized GEMV; q, k, v and the output
-      gate of a delta-net layer are one stacked matrix, beta and alpha another; a stream
-      write and the reads that follow it are one kernel (the shared expert's sum is added
-      there); the router matrix, whose F32 values all have 16 zero low bits, is stored as
-      their upper halves (exact, half the bytes); the float expert kernel looks code
-      values up in shared memory instead of computing them (5.7 to 4.9 ms per token, same
-      sums in the same order). Tried and dropped: the shared expert on a second HIP stream
-      (36.9 tok/s, slower). Decoding stays on the exact path, within 2.4e-6 per layer of
-      the NumPy forward, and reads about 3.56 GB of weights per token; at the 232 GB/s the
-      output head reaches that is 15 ms, against 23.4 ms measured. Per token (with stage
-      sync, 26.0 ms): delta-net projections 5.4, routed experts 4.9, output head 2.8,
-      shared expert 2.7, stream steps 2.7 (inflated by the sync), router 1.1. Not done:
-      one kernel for a delta-net layer's convolution, norms, recurrence and gate (five
-      launches per layer), stacked q/k/v for attention layers, a HIP graph for the token
-      step. `NANO_PROFILE=1` prints the per-stage split (it synchronizes after every
+- [~] M6 decode tuning. Target above 45 tok/s; measured 46.4 tok/s (128 tokens) and 46.2
+      (600) with `gufo bench`, greedy (43.5 and 42.6 before this round; 38.8 and 37.7
+      before the round ahead of it); llama.cpp gives 37.2. With context (2048-token
+      prompt / 128 tokens): depth 4096: 868 / 44.6 tok/s; 16,384: 751 / 43.9; 61,000:
+      501 / 41.5 (decode was 40.0, 39.4 and 36.9). Prompt: 806 +- 4 at 512 tokens (three
+      repetitions; an earlier 765 +- 49 was noise), 994 +- 34 at 2048, 164 at 28.
+      Served, with sampling (`~/ds4-halo/eval/run_eval.py`, 24 coding tasks, 1 sample,
+      cap 49,152, temperature 1.0 / top_p 1.0 / min_p 0.005): 24/24, 70,484 completion
+      tokens in 26.6 minutes, 44.2 tok/s overall, 43.8 to 46.6 per request (the same
+      eval before this round: 24/24, 80,448 tokens, 35.5 min, 37.7 tok/s; llama.cpp's
+      two samples: 33.7 and 36.2 tok/s).
+      Done earlier: quantized matrices stay in their GGUF blocks and use Gufo's
+      wave-per-row quantized GEMV; q, k, v and the output gate of a delta-net layer are
+      one stacked matrix, beta and alpha another; the router matrix, whose F32 values all
+      have 16 zero low bits, is stored as their upper halves (exact, half the bytes); the
+      float expert kernel looks code values up in shared memory.
+      Done this round:
+      - Sampling (runner): with plain temperature and min-p sampling the sampler is
+        handed only the tokens min-p can keep, in token order, which draws the same
+        token from the same random number (checked: a seeded 1600-token request gives
+        the same text with `NANO_FULL_ROW_SAMPLING=1`); the row scan and the finite
+        check are one AVX2 pass each. Host time per token fell from about 1.5 ms to 0.2.
+        Any other sampler configuration, a grammar, penalties, a forced or deferred
+        token, or requested logprobs' selection still take the whole row.
+      - A stream step is two launches, twelve blocks each (write and reads, then the
+        norm scale), instead of one block per token: one block kept the pass on a single
+        compute unit and cost about 1.5 ms per token. The sums of squares now add up in
+        a different order, so results move at float rounding (exact path against the
+        NumPy forward: 2.9e-6 on the 46-token prompt, 9.2e-6 on the first 8 layers of the
+        3000-token one, from 2.4e-6 and 3.9e-6).
+      - One token's delta-net convolution, history shift and L2 norms are one launch,
+        and its recurrence applies the output gate (4 launches fewer per layer, same
+        sums in the same order: chunked and token-by-token runs still agree bit for bit).
+      - The indexer's top-k select searches its histogram by groups of bins and uses
+        1024 threads; it took 0.84 ms per token at depth 4096 (1.2 at 30,000) and takes
+        0.24. Same selection.
+      - Router ranking runs in eight blocks and the combine kernel forms the weights
+        (same values; no measurable gain, kept).
+      Tried and dropped: a HIP graph for the token step (19.8 ms against 19.7 direct for
+      the trunk, so host launch cost is not what limits decoding); the shared expert's
+      activation inside the combine kernel (no gain); the shared expert on a second HIP
+      stream (slower).
+      Decoding stays on the exact path and reads about 3.55 GB of weights per token; at
+      the 232 GB/s the output head reaches that is 15.3 ms, against 21.6 ms measured. Per
+      token at depth 4096 (with stage sync, 26.3 ms): delta-net projections 5.5, routed
+      experts 4.7, output head 2.8, shared expert 2.8, stream steps 1.4, router 1.3,
+      dense layers 1.0, attention projections 1.0, indexer 0.7. What is left is spread
+      over many launches of 10 to 20 microseconds; kernels that put a token's work in one
+      block (expert combine, LayerNorm) or few (the recurrence, 24) are the first
+      candidates. Not done: attention q/k/v stacked. A smaller output head (it is Q6_K,
+      0.66 GB per token) would be a change to the model file and its quality, not to the
+      port. `NANO_PROFILE=1` prints the per-stage split (it synchronizes after every
       stage, which costs about 10%).
+      MTP drafts (M9), assessed and not built: a draft costs the MTP layer plus the
+      output head (about 0.73 GB) and a two-token verification reads the dense weights
+      once and the experts twice (about 4.5 GB), so a cycle is about 5.2 GB against 3.55
+      for a plain token and pays off only above 47% acceptance (+9% at 60%, +16% at 70%).
+      llama.cpp accepted 33 to 57% of drafted tokens on this model and was slower with
+      drafts (30 to 36 tok/s against 37.2). It would also need exact two-token GEMV
+      kernels. Not recommended now.
+      Found while checking, not fixed (serving, M7): after a tool call the model
+      sometimes writes a few more tokens before it stops, and they arrive as `content`
+      beside the call (`"\n```"`, `"\n</invoke>"`; 3 of 7 requests tried).
 - [~] M7 chat template, tool dialect, reasoning tags, sampling defaults; `gufo serve`.
       Chat rendering done (`src/chat_template.{hpp,cpp}`): a `ChatRequest` straight to ids
       (system/developer, user, assistant with thoughts and tool calls, tool results, tool
@@ -174,7 +218,8 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       855 / 40.0 tok/s; 16,384: 742 / 39.4; 61,000: 500 / 36.9. Served: 15.7K-token
       prompt 836 tok/s, 37.3K 671-738, 103.8K 520, then 33.7 tok/s decode. Decoding one
       token mixes values in one block per 32 keys (first version: one block, 7 ms per
-      token of 34 at depth 4096). Not tuned: indexer scores (1.2 ms per token decoding).
+      token of 34 at depth 4096). The select was tuned in M6; the scores read every index
+      key (0.2 ms per token at depth 4096, 0.7 at 30,000).
       Cache adapter and runner done (`src/runner.cpp`): components are a small header,
       the logits, the recurrent state (delta-net histories and states, by piece) and per
       attention layer three row stores (keys, values, index keys). Copies are
@@ -186,8 +231,8 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       temperature 1.0 / top_p 1.0 / min_p 0.005: 24/24, 77,345 completion tokens, 40.3
       minutes (32.0 tok/s overall; llama.cpp's two samples: 24/24 each, 62,494 tokens in
       30.9 min and 73,848 in 34.0 min, 33.7 and 36.2 tok/s). That run predates the
-      one-token value mix above, when decode at depth fell to about 30 tok/s; with
-      sampling on, the served rate is 38.7 tok/s against 41 greedy (500 tokens).
+      one-token value mix above, when decode at depth fell to about 30 tok/s. Current
+      numbers, with context too, are under M6.
 - [ ] M9 MTP drafts; vision.
 
 ## Rules

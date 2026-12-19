@@ -69,7 +69,12 @@ batched one, and `NANO_TOKENS_OUT=FILE` writes the generated token ids: together
 where a batched prefill changes a greedy continuation (docs/PLAN.md, M5).
 
 `NANO_PROFILE=1` makes the engine print time per stage for decode and prompt processing
-when it is destroyed (`gufo bench` and `gufo prompt` both do). The device target links
+when it is destroyed (`gufo bench` and `gufo prompt` both do). `NANO_RUNNER_PROFILE=1`
+makes the serving runner print, every 512 decoded tokens, the host time per token spent
+selecting, in the forward pass, in its checks, in the cache guard and outside the runner.
+`NANO_FULL_ROW_SAMPLING=1` makes the runner hand the sampler the whole logit row instead
+of the tokens min-p can keep; with a seed the two give the same text, which is the check
+for that shortcut. The device target links
 `gufo::qwen_family` for Gufo's quantized GEMV and WMMA GEMM, an experimental surface.
 
 Conversations marked `expect_difference` must differ from llama.cpp; the reasons are in
