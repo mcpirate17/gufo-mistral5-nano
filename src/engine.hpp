@@ -14,9 +14,11 @@
 namespace gufo::models::mistral5_nano {
 
 struct EngineOptions {
-  /// Tokens a session may hold. Without the lightning indexer the engine is
-  /// exact only up to `indexer_top_k` tokens, so larger values are refused.
+  /// Tokens a session may hold, up to the model's context length.
   std::uint32_t max_context{2048};
+  /// Keys a token attends to at most; zero keeps the model's indexer top-k.
+  /// Smaller values are for tests of the indexer on short prompts.
+  std::uint32_t indexer_top_k{0};
   /// Tokens one forward pass processes at a time.
   std::uint32_t chunk_tokens{128};
   bool verbose{false};
@@ -74,6 +76,38 @@ public:
                bool all_logits, std::vector<float>* logits,
                const LayerObserver* observer = nullptr,
                Path path = Path::kExact) const;
+
+  /// A session's device buffers, for checkpoints. Row buffers hold one row per
+  /// token and are valid up to the session's position; recurrent blocks are
+  /// valid as a whole, at that position only.
+  struct SessionBuffers {
+    struct Rows {
+      void* data{nullptr};
+      std::size_t row_bytes{0};
+    };
+    struct Block {
+      void* data{nullptr};
+      std::size_t bytes{0};
+    };
+    /// Attention layers in order, each: keys, values, indexer keys.
+    std::vector<Rows> rows;
+    /// Delta-net layers in order, each: convolution history, state.
+    std::vector<Block> recurrent;
+  };
+  [[nodiscard]] SessionBuffers Buffers(Session& session) const;
+  /// Declares the buffers hold the state after `position` tokens.
+  void SetPosition(Session& session, std::size_t position) const;
+  /// Waits for the device.
+  void Synchronize() const;
+  /// Copies between host memory and a session buffer, in either direction,
+  /// and waits for the copy.
+  void CopyBytes(void* destination, const void* source, std::size_t bytes) const;
+  /// Device memory free right now, or zero when it cannot be queried.
+  [[nodiscard]] static std::size_t FreeDeviceBytes();
+  /// Device bytes one session holds.
+  [[nodiscard]] std::size_t session_bytes() const;
+  /// Keys a token attends to at most.
+  [[nodiscard]] std::uint32_t attention_window() const;
 
   [[nodiscard]] const NanoConfig& config() const;
   [[nodiscard]] std::uint32_t max_context() const;

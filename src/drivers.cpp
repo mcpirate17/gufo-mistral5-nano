@@ -24,6 +24,9 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Context of a session when the caller names none.
+constexpr std::uint32_t kDefaultContext = 65536;
+
 void PrintModelLoadTime(Clock::time_point start, bool success = true) {
   if (start == Clock::time_point{})
     return;
@@ -57,13 +60,12 @@ bool Load(const core::GgufReader& reader, std::uint32_t max_context,
     std::cerr << "Error loading the Mistral 5 Nano tokenizer: " << error << '\n';
     return false;
   }
-  const std::uint32_t limit = out->layout->config.indexer_top_k;
+  // The model's own context (1M tokens) would take 21 GiB of state per session.
+  const std::uint32_t limit = out->layout->config.context_length;
   EngineOptions options;
-  options.max_context = max_context == 0 ? limit : max_context;
+  options.max_context = max_context == 0 ? std::min(limit, kDefaultContext) : max_context;
   if (options.max_context > limit) {
-    std::cerr << "Note: the Mistral 5 Nano reference engine has no lightning "
-                 "indexer yet; context limited to "
-              << limit << " tokens\n";
+    std::cerr << "Note: context limited to the model's " << limit << " tokens\n";
     options.max_context = limit;
   }
   options.chunk_tokens = chunk_tokens;

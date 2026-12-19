@@ -389,14 +389,20 @@ __global__ void DeltaGateKernel(float* out, const float* gate, int stride,
 // Multi-query attention over the cached keys and values, causal within the
 // chunk, in three kernels. Scores: one wave per key and token computes the
 // scaled dot products with every head's query, lane l taking eight columns.
+//
+// A token sees at most `window` keys (the indexer's top-k). While no more keys
+// than that are visible to it, slot p of its score row is key p; past that the
+// slots are the keys `sel` lists for it, in ascending order.
 __global__ void AttnScoreKernel(const float* q, const float* keys, float* scores,
                                 int score_stride, int past, int heads,
-                                float scale) {
+                                float scale, const int* sel, int window) {
   const int lane = static_cast<int>(threadIdx.x & 31U);
-  const int j = static_cast<int>(blockIdx.x * (blockDim.x >> 5U) + (threadIdx.x >> 5U));
+  const int slot = static_cast<int>(blockIdx.x * (blockDim.x >> 5U) + (threadIdx.x >> 5U));
   const std::size_t t = blockIdx.y;
-  if (j > past + static_cast<int>(t))
+  const int visible = past + static_cast<int>(t) + 1;
+  if (slot >= (visible < window ? visible : window))
     return;
+  const int j = visible > window ? sel[t * static_cast<std::size_t>(window) + slot] : slot;
   float w[8];
   const float* kp = keys + static_cast<std::size_t>(j) * kWideBlock + lane * 8;
   for (int i = 0; i < 8; ++i)
@@ -409,19 +415,20 @@ __global__ void AttnScoreKernel(const float* q, const float* keys, float* scores
     for (int off = 16; off > 0; off >>= 1)
       a += __shfl_xor(a, off);
     if (lane == 0)
-      scores[(t * heads + h) * static_cast<std::size_t>(score_stride) + j] = a * scale;
+      scores[(t * heads + h) * static_cast<std::size_t>(score_stride) + slot] = a * scale;
   }
 }
 
 // Scores to unnormalized softmax weights and their sum; one block per
 // (head, token).
 __global__ void AttnSoftmaxKernel(float* scores, int score_stride, float* totals,
-                                  int past, int heads) {
+                                  int past, int heads, int window) {
   __shared__ float acc[kWideBlock];
   const int tid = static_cast<int>(threadIdx.x);
   const std::size_t head = blockIdx.x;
   const std::size_t t = blockIdx.y;
-  const int n = past + static_cast<int>(t) + 1;
+  const int visible = past + static_cast<int>(t) + 1;
+  const int n = visible < window ? visible : window;
   float* sc = scores + (t * heads + head) * static_cast<std::size_t>(score_stride);
   float best = -3.0e38F;
   for (int j = tid; j < n; j += kWideBlock)
@@ -452,13 +459,16 @@ __global__ void AttnSoftmaxKernel(float* scores, int score_stride, float* totals
 // in shared memory so the values are read once for all heads.
 __global__ void AttnMixKernel(const float* scores, int score_stride,
                               const float* totals, const float* values,
-                              float* out, int past, int heads) {
+                              float* out, int past, int heads, const int* sel,
+                              int window) {
   constexpr int kTile = 32;
   constexpr int kH = 16;
   __shared__ float s_p[kH][kTile];
   const int tid = static_cast<int>(threadIdx.x);
   const std::size_t t = blockIdx.x;
-  const int n = past + static_cast<int>(t) + 1;
+  const int visible = past + static_cast<int>(t) + 1;
+  const int n = visible < window ? visible : window;
+  const int* list = visible > window ? sel + t * static_cast<std::size_t>(window) : nullptr;
   float acc[kH];
 #pragma unroll
   for (int h = 0; h < kH; ++h)
@@ -475,7 +485,8 @@ __global__ void AttnMixKernel(const float* scores, int score_stride,
     }
     __syncthreads();
     for (int jj = 0; jj < kTile; ++jj) {
-      const int j = j0 + jj < n ? j0 + jj : n - 1;
+      const int slot = j0 + jj < n ? j0 + jj : n - 1;
+      const int j = list != nullptr ? list[slot] : slot;
       const float v = values[static_cast<std::size_t>(j) * kWideBlock + tid];
 #pragma unroll
       for (int h = 0; h < kH; ++h)
@@ -485,6 +496,173 @@ __global__ void AttnMixKernel(const float* scores, int score_stride,
   }
   for (int h = 0; h < heads; ++h)
     out[(t * heads + h) * kWideBlock + tid] = acc[h] / totals[t * heads + h];
+}
+
+// ---- Lightning indexer --------------------------------------------------------
+
+// out[t] = LayerNorm(x[t]) * w + b over `width` values; one block per token.
+__global__ void LayerNormKernel(const float* x, int xstride, float* out,
+                                int ostride, const float* w, const float* b,
+                                int width, float eps) {
+  __shared__ float acc[kWideBlock];
+  const int tid = static_cast<int>(threadIdx.x);
+  const float* row = x + static_cast<std::size_t>(blockIdx.x) * xstride;
+  float sum = 0.0F;
+  for (int i = tid; i < width; i += kWideBlock)
+    sum += row[i];
+  acc[tid] = sum;
+  NANO_REDUCE_SUM(acc, kWideBlock)
+  const float mean = acc[0] / static_cast<float>(width);
+  __syncthreads();
+  float sq = 0.0F;
+  for (int i = tid; i < width; i += kWideBlock) {
+    const float d = row[i] - mean;
+    sq += d * d;
+  }
+  acc[tid] = sq;
+  NANO_REDUCE_SUM(acc, kWideBlock)
+  const float inv = 1.0F / sqrtf(acc[0] / static_cast<float>(width) + eps);
+  float* o = out + static_cast<std::size_t>(blockIdx.x) * ostride;
+  for (int i = tid; i < width; i += kWideBlock)
+    o[i] = (row[i] - mean) * inv * w[i] + b[i];
+}
+
+// in [t][width] to out [width][stride], so that neighbouring tokens are
+// neighbouring floats.
+__global__ void TransposeKernel(const float* in, int in_stride, float* out,
+                                int out_stride, int width, int n_tokens) {
+  const std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i >= static_cast<std::size_t>(width) * n_tokens)
+    return;
+  const std::size_t t = i % n_tokens;
+  const std::size_t c = i / n_tokens;
+  out[c * out_stride + t] = in[t * in_stride + c];
+}
+
+// score[t][j] = sum_h relu(q[t][h] . key[j]) * weight[t][h] * scale for the keys
+// token t sees. One wave per key, one lane per token of a group of 32; `qt` is
+// [head * dim + c][token]. Tokens that see no more than `window` keys need no
+// scores and are skipped.
+__global__ void IndexScoreKernel(const float* qt, int q_stride, const float* keys,
+                                 const float* weights, float* scores,
+                                 int score_stride, int past, int n_tokens,
+                                 int first_token, int heads, int dim, float scale) {
+  const int lane = static_cast<int>(threadIdx.x & 31U);
+  const int j = static_cast<int>(blockIdx.x * (blockDim.x >> 5U) + (threadIdx.x >> 5U));
+  const int t = first_token + static_cast<int>(blockIdx.y) * 32 + lane;
+  if (t >= n_tokens || j > past + t)
+    return;
+  const float* kp = keys + static_cast<std::size_t>(j) * dim;
+  float score = 0.0F;
+  for (int h = 0; h < heads; ++h) {
+    const float* qp = qt + static_cast<std::size_t>(h) * dim * q_stride + t;
+    float a = 0.0F;
+    for (int c = 0; c < dim; ++c)
+      a = __builtin_fmaf(qp[static_cast<std::size_t>(c) * q_stride], kp[c], a);
+    score += (a > 0.0F ? a : 0.0F) * weights[static_cast<std::size_t>(t) * heads + h];
+  }
+  scores[static_cast<std::size_t>(t) * score_stride + j] = score * scale;
+}
+
+__device__ inline std::uint32_t ScoreKey(float value) {
+  std::uint32_t bits;
+  __builtin_memcpy(&bits, &value, sizeof(bits));
+  return (bits & 0x80000000U) != 0U ? ~bits : bits | 0x80000000U;
+}
+
+// The `window` best-scored keys of each token that sees more than that, as
+// ascending key indices; equal scores go to the lower index. One block per
+// token: a three-digit radix select finds the score of rank `window`, then the
+// keys above it and the first equal ones are written in order.
+__global__ void IndexSelectKernel(const float* scores, int score_stride, int* sel,
+                                  int past, int first_token, int window) {
+  constexpr int kBins = 2048;
+  __shared__ int hist[kBins];
+  __shared__ int seg_gt[kWideBlock];
+  __shared__ int seg_eq[kWideBlock];
+  __shared__ std::uint32_t s_prefix;
+  __shared__ int s_need;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int t = first_token + static_cast<int>(blockIdx.x);
+  const int n = past + t + 1;
+  if (n <= window)
+    return;
+  const float* row = scores + static_cast<std::size_t>(t) * score_stride;
+  if (tid == 0) {
+    s_prefix = 0U;
+    s_need = window;
+  }
+  // Digits of 11, 11 and 10 bits, most significant first.
+  const int shifts[3] = {21, 10, 0};
+  const int widths[3] = {11, 11, 10};
+  for (int pass = 0; pass < 3; ++pass) {
+    for (int b = tid; b < kBins; b += kWideBlock)
+      hist[b] = 0;
+    __syncthreads();
+    const std::uint32_t prefix = s_prefix;
+    const int shift = shifts[pass];
+    const int upper = shift + widths[pass];
+    const std::uint32_t mask = (1U << widths[pass]) - 1U;
+    for (int j = tid; j < n; j += kWideBlock) {
+      const std::uint32_t key = ScoreKey(row[j]);
+      if (upper >= 32 || (key >> upper) == prefix)
+        atomicAdd(&hist[(key >> shift) & mask], 1);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      int need = s_need;
+      int bin = static_cast<int>(mask);
+      for (; bin > 0; --bin) {
+        if (hist[bin] >= need)
+          break;
+        need -= hist[bin];
+      }
+      s_need = need;
+      s_prefix = (prefix << widths[pass]) | static_cast<std::uint32_t>(bin);
+    }
+    __syncthreads();
+  }
+  const std::uint32_t threshold = s_prefix;
+  const int need_eq = s_need;
+  const int seg = (n + kWideBlock - 1) / kWideBlock;
+  const int begin = tid * seg;
+  const int end = begin + seg < n ? begin + seg : n;
+  int gt = 0;
+  int eq = 0;
+  for (int j = begin; j < end; ++j) {
+    const std::uint32_t key = ScoreKey(row[j]);
+    gt += key > threshold ? 1 : 0;
+    eq += key == threshold ? 1 : 0;
+  }
+  seg_gt[tid] = gt;
+  seg_eq[tid] = eq;
+  __syncthreads();
+  if (tid == 0) {
+    int sum_gt = 0;
+    int sum_eq = 0;
+    for (int i = 0; i < kWideBlock; ++i) {
+      const int g = seg_gt[i];
+      const int e = seg_eq[i];
+      seg_gt[i] = sum_gt;
+      seg_eq[i] = sum_eq;
+      sum_gt += g;
+      sum_eq += e;
+    }
+  }
+  __syncthreads();
+  int rank = seg_eq[tid];
+  int at = seg_gt[tid] + (rank < need_eq ? rank : need_eq);
+  int* out = sel + static_cast<std::size_t>(t) * window;
+  for (int j = begin; j < end; ++j) {
+    const std::uint32_t key = ScoreKey(row[j]);
+    if (key > threshold) {
+      out[at++] = j;
+    } else if (key == threshold) {
+      if (rank < need_eq)
+        out[at++] = j;
+      ++rank;
+    }
+  }
 }
 
 // Sigmoid routing with a score-space bias: the top `used` experts by
@@ -877,6 +1055,12 @@ struct LayerWeights {
   float* pre_exp_norm{nullptr};
   // Mixer.
   DevMat wq, wk, wv, wo;
+  // Lightning indexer (attention layers).
+  DevMat idx_k, idx_q, idx_proj;
+  float* idx_qn_w{nullptr};
+  float* idx_qn_b{nullptr};
+  float* idx_kn_w{nullptr};
+  float* idx_kn_b{nullptr};
   DevMat qkv;  // delta net: q, k, v and the output gate stacked
   DevMat ab;   // delta net: beta and alpha stacked
   float* conv{nullptr};
@@ -896,6 +1080,7 @@ struct Engine::Session::State {
   std::vector<float*> delta;    // per layer: [h][v][d]
   std::vector<float*> keys;     // per layer: [context][key width]
   std::vector<float*> values;
+  std::vector<float*> index;    // per layer: [context][indexer key width]
   std::vector<void*> owned;
   std::size_t position{0};
   ~State() {
@@ -911,14 +1096,14 @@ Engine::Session::~Session() = default;
 // and charges the time since the previous mark to one stage.
 enum Stage : int {
   kStStream, kStGdnProj, kStGdnConv, kStGdnAB, kStGdnStep, kStGdnGate, kStGdnOut,
-  kStAttnProj, kStAttnScore, kStAttnSoft, kStAttnMix, kStDense, kStRoute,
+  kStAttnProj, kStIndexer, kStAttnScore, kStAttnSoft, kStAttnMix, kStDense, kStRoute,
   kStLatentDown, kStLatentUp, kStExpGroup, kStExpUp, kStExpQuant, kStExpDown,
   kStExpCombine, kStShared, kStLogits, kStHost, kStCount
 };
 const char* const kStageNames[kStCount] = {
     "stream read/write", "gdn projections", "gdn conv+norm", "gdn alpha/beta",
     "gdn recurrence", "gdn gate+norm", "gdn output", "attention projections",
-    "attention scores", "attention softmax", "attention mix", "dense ffn",
+    "indexer", "attention scores", "attention softmax", "attention mix", "dense ffn",
     "moe router", "moe latent down", "moe latent up", "moe group slots",
     "moe experts up", "moe quantize", "moe experts down (float: both)", "moe combine",
     "moe shared expert", "logits", "host copies"};
@@ -979,6 +1164,8 @@ struct Engine::Impl {
   int streams{0};
   int groups{0}, key{0}, value{0}, updates{0}, taps{0}, channels{0};
   int heads{0}, head_width{0};
+  int window{0};  // keys a token attends to at most: the indexer's top-k
+  int idx_heads{0}, idx_dim{0};
   int experts{0}, used{0}, latent{0}, expert_hidden{0};
 
   // Scratch for one chunk.
@@ -998,6 +1185,11 @@ struct Engine::Impl {
   float* attn_out{nullptr};
   float* scores{nullptr};
   float* attn_tot{nullptr};
+  float* idx_tmp{nullptr};     // [chunk][indexer q width]
+  float* idx_qt{nullptr};      // [indexer q width][chunk]
+  float* idx_w{nullptr};       // [chunk][indexer heads]
+  float* idx_scores{nullptr};  // [chunk][context]
+  int* idx_sel{nullptr};       // [chunk][window]
   float* route_logits{nullptr};
   int* route_ids{nullptr};
   float* route_weights{nullptr};
@@ -1074,6 +1266,40 @@ struct Engine::Impl {
       throw std::runtime_error("tensor " + name + ": expected float storage");
     }
     return Upload(host);
+  }
+
+  // A small matrix as floats whatever its storage, so both paths multiply by
+  // it the same way.
+  DevMat UploadSmallMat(const ModelLayout& layout, const std::string& name) {
+    const TensorEntry& t = Need(layout, name);
+    if (t.shape.size() != 2)
+      throw std::runtime_error("tensor " + name + ": expected a matrix");
+    DevMat m;
+    m.fmt = kF32;
+    m.cols = static_cast<int>(t.shape[0]);
+    m.rows = static_cast<int>(t.shape[1]);
+    std::vector<float> host(t.elements);
+    const auto* raw = static_cast<const std::uint8_t*>(t.data);
+    if (t.type == kTypeF32) {
+      std::memcpy(host.data(), raw, t.elements * sizeof(float));
+    } else if (t.type == kTypeF16 || t.type == kTypeBF16) {
+      for (std::size_t i = 0; i < t.elements; ++i)
+        host[i] = t.type == kTypeF16 ? HalfToFloat(Load16(raw + 2 * i))
+                                     : Bf16ToFloat(Load16(raw + 2 * i));
+    } else if (t.type == kTypeQ8_0 && t.elements % 32 == 0) {
+      for (std::size_t b = 0; b < t.elements / 32; ++b) {
+        const std::uint8_t* block = raw + b * 34;
+        const float d = HalfToFloat(Load16(block));
+        for (int i = 0; i < 32; ++i)
+          host[b * 32 + i] = d * static_cast<float>(static_cast<std::int8_t>(block[2 + i]));
+      }
+    } else {
+      throw std::runtime_error("tensor " + name + ": storage type " +
+                               std::string(GgmlTypeName(t.type)) +
+                               " is not supported for a small matrix");
+    }
+    m.q = Upload(host);
+    return m;
   }
 
   DevMat UploadMat(const ModelLayout& layout, const std::string& name) {
@@ -1228,11 +1454,15 @@ struct Engine::Impl {
     used = static_cast<int>(c.expert_used_count);
     latent = static_cast<int>(c.moe_latent_size);
 
-    if (options.max_context == 0 || options.max_context > c.indexer_top_k) {
-      throw std::runtime_error(
-          "the reference engine has no lightning indexer: max_context must be "
-          "1.." + std::to_string(c.indexer_top_k));
-    }
+    if (options.max_context == 0 || options.max_context > c.context_length)
+      throw std::runtime_error("max_context must be 1.." + std::to_string(c.context_length));
+    window = static_cast<int>(options.indexer_top_k != 0 ? options.indexer_top_k
+                                                         : c.indexer_top_k);
+    window = std::min(window, static_cast<int>(options.max_context));
+    idx_heads = static_cast<int>(c.indexer_head_count);
+    idx_dim = static_cast<int>(c.indexer_key_length);
+    if (idx_dim > kWideBlock || idx_heads > 16)
+      throw std::runtime_error("indexer dimensions are outside the engine's kernels");
     if (streams > 8 || key != 128 || value != 64 || head_width != kWideBlock ||
         c.value_length != c.key_length || heads > 16 || experts > 1024 || used > 32 ||
         c.router_bias_space != "score" || c.expert_gating_func != 2 ||
@@ -1262,6 +1492,18 @@ struct Engine::Impl {
         l.wq = UploadMat(layout, p + "attn_q.weight");
         l.wk = UploadMat(layout, p + "attn_k.weight");
         l.wv = UploadMat(layout, p + "attn_v.weight");
+        l.idx_k = UploadMat(layout, p + "indexer.attn_k.weight");
+        l.idx_q = UploadMat(layout, p + "indexer.attn_q_b.weight");
+        l.idx_proj = UploadSmallMat(layout, p + "indexer.proj.weight");
+        l.idx_qn_w = UploadFloats(layout, p + "indexer.q_norm.weight");
+        l.idx_qn_b = UploadFloats(layout, p + "indexer.q_norm.bias");
+        l.idx_kn_w = UploadFloats(layout, p + "indexer.k_norm.weight");
+        l.idx_kn_b = UploadFloats(layout, p + "indexer.k_norm.bias");
+        if (l.idx_k.rows != idx_dim || l.idx_q.rows != idx_dim * idx_heads ||
+            l.idx_proj.rows != idx_heads) {
+          throw std::runtime_error("layer " + std::to_string(il) +
+                                   ": indexer projections have the wrong size");
+        }
       } else {
         l.qkv = UploadStacked(layout, {p + "attn_q.weight", p + "attn_k.weight",
                                        p + "attn_v.weight", p + "attn_gate.weight"});
@@ -1338,8 +1580,15 @@ struct Engine::Impl {
     delta_out = Alloc<float>(chunk * groups * value);
     attn_q = Alloc<float>(chunk * heads * head_width);
     attn_out = Alloc<float>(chunk * heads * head_width);
-    scores = Alloc<float>(chunk * heads * options.max_context);
+    scores = Alloc<float>(chunk * heads * window);
     attn_tot = Alloc<float>(chunk * heads);
+    idx_tmp = Alloc<float>(chunk * std::max(idx_dim * idx_heads, 1));
+    if (options.max_context > static_cast<std::uint32_t>(window)) {
+      idx_qt = Alloc<float>(chunk * idx_dim * idx_heads);
+      idx_w = Alloc<float>(chunk * idx_heads);
+      idx_scores = Alloc<float>(chunk * options.max_context);
+      idx_sel = Alloc<int>(chunk * window);
+    }
     route_logits = Alloc<float>(chunk * experts);
     route_ids = Alloc<int>(chunk * used);
     route_weights = Alloc<float>(chunk * used);
@@ -1541,24 +1790,64 @@ struct Engine::Impl {
       Mul(l.wk, cur, keys, n_tokens, false);
       Mul(l.wv, cur, values, n_tokens, false);
     }
+    // Indexer keys of the new tokens: LayerNorm(indexer k . x). `cur` is still
+    // the input quantized last on the batched path.
+    Mul(l.idx_k, cur, idx_tmp, n_tokens, false);
+    hipLaunchKernelGGL(LayerNormKernel, dim3(static_cast<unsigned>(n_tokens)),
+                       dim3(kWideBlock), 0, nullptr, idx_tmp, idx_dim,
+                       st.index[il] + static_cast<std::size_t>(past) * idx_dim,
+                       idx_dim, l.idx_kn_w, l.idx_kn_b, idx_dim,
+                       config.layer_norm_epsilon);
     prof.Mark(kStAttnProj);
-    const int stride = static_cast<int>(options.max_context);
+    // Tokens that see more than `window` keys attend to the indexer's choice.
+    const int first_indexed = std::max(0, window - past);
+    const int* sel = nullptr;
+    if (first_indexed < n_tokens) {
+      const int qw = idx_dim * idx_heads;
+      Gemm(l.idx_proj, cur, width, idx_w, idx_heads, n_tokens);
+      hipLaunchKernelGGL(LayerNormKernel, dim3(static_cast<unsigned>(n_tokens)),
+                         dim3(kWideBlock), 0, nullptr, cur, width, wide_a, width,
+                         l.idx_qn_w, l.idx_qn_b, width, config.layer_norm_epsilon);
+      Mul(l.idx_q, wide_a, idx_tmp, n_tokens, true);
+      const int q_stride = static_cast<int>(
+          (options.chunk_tokens + kBatchPad - 1) / kBatchPad * kBatchPad);
+      hipLaunchKernelGGL(TransposeKernel,
+                         dim3(Blocks(static_cast<std::size_t>(n_tokens) * qw, 256)),
+                         dim3(256), 0, nullptr, idx_tmp, qw, idx_qt, q_stride, qw,
+                         n_tokens);
+      const int stride = static_cast<int>(options.max_context);
+      hipLaunchKernelGGL(
+          IndexScoreKernel,
+          dim3(Blocks(static_cast<std::size_t>(past + n_tokens), 8),
+               Blocks(static_cast<std::size_t>(n_tokens - first_indexed), 32)),
+          dim3(256), 0, nullptr, idx_qt, q_stride, st.index[il], idx_w, idx_scores,
+          stride, past, n_tokens, first_indexed, idx_heads, idx_dim,
+          1.0F / std::sqrt(static_cast<float>(qw)));
+      hipLaunchKernelGGL(IndexSelectKernel,
+                         dim3(static_cast<unsigned>(n_tokens - first_indexed)),
+                         dim3(kWideBlock), 0, nullptr, idx_scores, stride, idx_sel,
+                         past, first_indexed, window);
+      sel = idx_sel;
+      prof.Mark(kStIndexer);
+    }
+    const int stride = window;
     const float scale = 1.0F / std::sqrt(static_cast<float>(head_width));
     hipLaunchKernelGGL(AttnScoreKernel,
-                       dim3(Blocks(static_cast<std::size_t>(past + n_tokens), 8),
+                       dim3(Blocks(static_cast<std::size_t>(
+                                       std::min(past + n_tokens, window)), 8),
                             static_cast<unsigned>(n_tokens)),
                        dim3(256), 0, nullptr, attn_q, st.keys[il], scores, stride,
-                       past, heads, scale);
+                       past, heads, scale, sel, window);
     prof.Mark(kStAttnScore);
     hipLaunchKernelGGL(AttnSoftmaxKernel,
                        dim3(static_cast<unsigned>(heads),
                             static_cast<unsigned>(n_tokens)),
                        dim3(kWideBlock), 0, nullptr, scores, stride, attn_tot, past,
-                       heads);
+                       heads, window);
     prof.Mark(kStAttnSoft);
     hipLaunchKernelGGL(AttnMixKernel, dim3(static_cast<unsigned>(n_tokens)),
                        dim3(kWideBlock), 0, nullptr, scores, stride, attn_tot,
-                       st.values[il], attn_out, past, heads);
+                       st.values[il], attn_out, past, heads, sel, window);
     prof.Mark(kStAttnMix);
     Mul(l.wo, attn_out, update, n_tokens, true);
     prof.Mark(kStAttnProj);
@@ -1785,6 +2074,7 @@ std::unique_ptr<Engine::Session> Engine::NewSession() const {
   st->delta.assign(n_layer, nullptr);
   st->keys.assign(n_layer, nullptr);
   st->values.assign(n_layer, nullptr);
+  st->index.assign(n_layer, nullptr);
   const auto alloc = [&](std::size_t floats) {
     void* p = nullptr;
     NANO_HIP(hipMalloc(&p, floats * sizeof(float)));
@@ -1800,6 +2090,7 @@ std::unique_ptr<Engine::Session> Engine::NewSession() const {
           static_cast<std::size_t>(m.options.max_context) * m.head_width;
       st->keys[il] = alloc(n);
       st->values[il] = alloc(n);
+      st->index[il] = alloc(static_cast<std::size_t>(m.options.max_context) * m.idx_dim);
     }
   }
   auto session = std::make_unique<Session>(std::move(st));
@@ -1838,8 +2129,7 @@ void Engine::Forward(Session& session, std::span<const std::uint32_t> tokens,
   if (st.position + tokens.size() > m.options.max_context) {
     throw std::runtime_error(
         "context is full: " + std::to_string(st.position + tokens.size()) +
-        " tokens exceed the engine's " + std::to_string(m.options.max_context) +
-        " (longer contexts need the lightning indexer)");
+        " tokens exceed the session's " + std::to_string(m.options.max_context));
   }
   for (const std::uint32_t token : tokens) {
     if (token >= m.config.vocab_size)
@@ -1864,6 +2154,68 @@ void Engine::Forward(Session& session, std::span<const std::uint32_t> tokens,
     m.Chunk(st, tokens.data() + at, static_cast<int>(n), at, all_logits, out,
             observer, &observed, path == Path::kBatched);
   }
+}
+
+Engine::SessionBuffers Engine::Buffers(Session& session) const {
+  const Impl& m = *impl_;
+  Session::State& st = *session.state;
+  SessionBuffers b;
+  const std::size_t row = static_cast<std::size_t>(m.head_width) * sizeof(float);
+  for (std::size_t il = 0; il < m.layers.size(); ++il) {
+    if (st.history[il] != nullptr) {
+      b.recurrent.push_back({st.history[il], static_cast<std::size_t>(m.taps - 1) *
+                                                 m.channels * sizeof(float)});
+      b.recurrent.push_back({st.delta[il], static_cast<std::size_t>(m.groups) *
+                                               m.value * m.key * sizeof(float)});
+    } else {
+      b.rows.push_back({st.keys[il], row});
+      b.rows.push_back({st.values[il], row});
+      b.rows.push_back({st.index[il], static_cast<std::size_t>(m.idx_dim) * sizeof(float)});
+    }
+  }
+  return b;
+}
+
+void Engine::SetPosition(Session& session, std::size_t position) const {
+  if (position > impl_->options.max_context)
+    throw std::runtime_error("position beyond the session's context");
+  session.state->position = position;
+}
+
+void Engine::Synchronize() const { NANO_HIP(hipDeviceSynchronize()); }
+
+void Engine::CopyBytes(void* destination, const void* source,
+                       std::size_t bytes) const {
+  if (bytes == 0)
+    return;
+  NANO_HIP(hipMemcpy(destination, source, bytes, hipMemcpyDefault));
+}
+
+std::size_t Engine::FreeDeviceBytes() {
+  std::size_t free_bytes = 0;
+  std::size_t total_bytes = 0;
+  return hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess ? free_bytes : 0;
+}
+
+std::size_t Engine::session_bytes() const {
+  const Impl& m = *impl_;
+  std::size_t bytes = 0;
+  for (const LayerSpec& spec : m.config.layers) {
+    if (&spec - m.config.layers.data() >= static_cast<std::ptrdiff_t>(m.layers.size()))
+      break;
+    if (spec.mixer == MixerKind::kDeltaNet) {
+      bytes += (static_cast<std::size_t>(m.taps - 1) * m.channels +
+                static_cast<std::size_t>(m.groups) * m.value * m.key) * sizeof(float);
+    } else {
+      bytes += static_cast<std::size_t>(m.options.max_context) *
+               (2 * m.head_width + m.idx_dim) * sizeof(float);
+    }
+  }
+  return bytes;
+}
+
+std::uint32_t Engine::attention_window() const {
+  return static_cast<std::uint32_t>(impl_->window);
 }
 
 const NanoConfig& Engine::config() const { return impl_->config; }

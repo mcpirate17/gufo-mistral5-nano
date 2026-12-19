@@ -3,12 +3,16 @@
 
 usage: nano_ref.py GGUF_PY_DIR MODEL.gguf ORACLE_DIR [n_layers [SAVE_DIR]]
 
+ORACLE_DIR needs tokens.txt; layers and logits it lacks are not compared. NANO_TOPK=N in the
+environment replaces the indexer's top-k, so that a short prompt exercises the indexer.
+
 Runs the token ids in ORACLE_DIR/tokens.txt one sequence at a time and compares every layer's
 stream state and the final logits with the llama.cpp dump in ORACLE_DIR (tools/oracle).
 With SAVE_DIR it also writes its own results there (l_out-N.bin as [T, stream, n_embd]
 float32, logits.bin as [T, vocab]) for the engine check to compare with.
 Slow and simple on purpose: it is the specification the GPU engine is tested against.
 """
+import os
 import sys
 
 import numpy as np
@@ -110,17 +114,38 @@ def gdn(m, il, x, st):
     return out @ m.w(p + "attn_output.weight").T
 
 
-def mqa(m, il, x, st):
-    """Multi-query attention without positions. No indexer: contexts up to top_k only."""
+def mqa(m, il, x, st, top_k):
+    """Multi-query attention without positions. A token that sees more than top_k keys
+    attends to the top_k the lightning indexer scores highest (ties: lowest index)."""
     p = f"blk.{il}."
     T = x.shape[0]
     q = (x @ m.w(p + "attn_q.weight").T).reshape(T, 16, 256)
     k = np.concatenate([st.get("k", np.zeros((0, 256), np.float32)), x @ m.w(p + "attn_k.weight").T])
     v = np.concatenate([st.get("v", np.zeros((0, 256), np.float32)), x @ m.w(p + "attn_v.weight").T])
     st["k"], st["v"] = k, v
-    past = k.shape[0] - T
-    scores = np.einsum("thd,jd->thj", q, k) / 16.0
-    mask = np.arange(k.shape[0])[None, :] > (past + np.arange(T))[:, None]
+    n = k.shape[0]
+    past = n - T
+    scores = (q.reshape(T * 16, 256) @ k.T).reshape(T, 16, n) / 16.0
+    mask = np.arange(n)[None, :] > (past + np.arange(T))[:, None]
+    eps = m.kv("attention.layer_norm_epsilon")
+    ik = layer_norm(x @ m.w(p + "indexer.attn_k.weight").T, m.w(p + "indexer.k_norm.weight"),
+                    m.w(p + "indexer.k_norm.bias"), eps)
+    keys = np.concatenate([st.get("ik", np.zeros((0, ik.shape[1]), np.float32)), ik])
+    st["ik"] = keys
+    if n > top_k:
+        heads, dim = m.kv("attention.indexer.head_count"), keys.shape[1]
+        iq = layer_norm(x, m.w(p + "indexer.q_norm.weight"), m.w(p + "indexer.q_norm.bias"), eps)
+        iq = iq @ m.w(p + "indexer.attn_q_b.weight").T
+        wts = x @ m.w(p + "indexer.proj.weight").T / np.sqrt(np.float32(dim * heads))
+        dots = np.maximum((iq.reshape(T * heads, dim) @ keys.T).reshape(T, heads, n), 0.0)
+        isc = np.einsum("thj,th->tj", dots, wts)
+        isc = np.where(mask, -np.inf, isc)
+        for t in range(T):
+            if past + t + 1 > top_k:
+                keep = np.argsort(-isc[t], kind="stable")[:top_k]
+                drop = np.ones(n, bool)
+                drop[keep] = False
+                mask[t] |= drop
     scores = np.where(mask[:, None, :], -np.inf, scores)
     scores = np.exp(scores - scores.max(axis=-1, keepdims=True))
     scores /= scores.sum(axis=-1, keepdims=True)
@@ -134,14 +159,20 @@ def moe(m, il, x, routed, n_used, scale):
     select = probs + m.w(p + "exp_probs_b.bias")
     latent_in = routed @ m.w(p + "ffn_latent_down.weight").T
     latent = np.zeros_like(latent_in)
+    by_expert = {}
     for t in range(x.shape[0]):
         ids = np.argsort(-select[t], kind="stable")[:n_used]
         wts = probs[t, ids]
         wts = wts / max(wts.sum(), 6.103515625e-5) * scale
         for e, wt in zip(ids, wts):
-            up = m.expert(p + "ffn_up_exps.weight", e)
-            down = m.expert(p + "ffn_down_exps.weight", e)
-            latent[t] += wt * (relu_sqr(latent_in[t] @ up.T) @ down.T)
+            by_expert.setdefault(int(e), []).append((t, wt))
+    # Each expert is read once for all the tokens routed to it.
+    for e, slots in sorted(by_expert.items()):
+        up = m.expert(p + "ffn_up_exps.weight", e)
+        down = m.expert(p + "ffn_down_exps.weight", e)
+        ts = np.array([t for t, _ in slots])
+        ws = np.array([wt for _, wt in slots], np.float32)
+        latent[ts] += ws[:, None] * (relu_sqr(latent_in[ts] @ up.T) @ down.T)
     latent = rms_norm(latent, m.w(p + "ffn_routed_norm.weight"))
     shared = relu_sqr(x @ m.w(p + "ffn_up_shexp.weight").T) @ m.w(p + "ffn_down_shexp.weight").T
     return shared + latent @ m.w(p + "ffn_latent_up.weight").T
@@ -159,6 +190,7 @@ def main():
     ff_exp = m.kv("expert_feed_forward_length")
     n_used, scale = m.kv("expert_used_count"), m.kv("expert_weights_scale")
     T = len(tokens)
+    top_k = int(os.environ.get("NANO_TOPK", m.kv("attention.indexer.top_k")))
 
     t = m.t["token_embd.weight"]
     rows = np.asarray(t.data).reshape(int(t.shape[1]), -1)[tokens]
@@ -176,7 +208,7 @@ def main():
         p = f"blk.{il}."
         cur = read(p + "hc_attn_read.weight", p + "attn_norm.weight")
         routed = read(p + "hc_moe_read.weight", p + "ffn_pre_exp_norm.weight") if ff_exp[il] else None
-        cur = gdn(m, il, cur, {}) if kv_heads[il] == 0 else mqa(m, il, cur, {})
+        cur = gdn(m, il, cur, {}) if kv_heads[il] == 0 else mqa(m, il, cur, {}, top_k)
         streams = write(p + "hc_attn_mix.weight", p + "hc_attn_write.weight", cur)
         if ff[il] or ff_exp[il]:
             cur = read(p + "hc_ffn_read.weight", p + "ffn_norm.weight")
@@ -187,19 +219,23 @@ def main():
             streams = write(p + "hc_ffn_mix.weight", p + "hc_ffn_write.weight", cur)
         if save:
             streams.astype(np.float32).tofile(f"{save}/l_out-{il}.bin")
+        kind = ("G" if kv_heads[il] == 0 else "A") + ("E" if ff_exp[il] else "D" if ff[il] else "-")
+        if not os.path.exists(f"{oracle}/l_out-{il}.0.bin"):
+            print(f"layer {il:2d} {kind}  |out| {np.abs(streams).max():.3g}", flush=True)
+            continue
         ref = np.fromfile(f"{oracle}/l_out-{il}.0.bin", np.float32).reshape(T, -1, 3).transpose(0, 2, 1)
         err = np.abs(streams - ref).max() / np.abs(ref).max()
         worst = max(worst, err)
-        kind = ("G" if kv_heads[il] == 0 else "A") + ("E" if ff_exp[il] else "D" if ff[il] else "-")
         print(f"layer {il:2d} {kind}  max rel err {err:.2e}  |ref| {np.abs(ref).max():.3g}", flush=True)
     if limit >= n_layer:
         x = read("hc_head_read.weight", "output_norm.weight")
         logits = x @ m.w("output.weight").T
         if save:
             logits.astype(np.float32).tofile(f"{save}/logits.bin")
-        ref = np.fromfile(f"{oracle}/logits.bin", np.float32).reshape(T, -1)
-        agree = (logits.argmax(1) == ref.argmax(1)).mean()
-        print(f"logits max abs err {np.abs(logits - ref).max():.3e}  argmax agreement {agree:.3f}")
+        if os.path.exists(f"{oracle}/logits.bin"):
+            ref = np.fromfile(f"{oracle}/logits.bin", np.float32).reshape(T, -1)
+            agree = (logits.argmax(1) == ref.argmax(1)).mean()
+            print(f"logits max abs err {np.abs(logits - ref).max():.3e}  argmax agreement {agree:.3f}")
     print(f"worst layer rel err {worst:.2e}")
 
 

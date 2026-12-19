@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <string>
@@ -84,6 +85,12 @@ int main(int argc, char** argv) {
   nano::EngineOptions options;
   options.verbose = true;
   options.chunk_tokens = 512;
+  // NANO_TOPK=N replaces the indexer's top-k (as in tools/reference/nano_ref.py),
+  // NANO_CTX=N the session's context.
+  if (const char* v = std::getenv("NANO_TOPK"); v != nullptr)
+    options.indexer_top_k = static_cast<std::uint32_t>(std::atoi(v));
+  if (const char* v = std::getenv("NANO_CTX"); v != nullptr)
+    options.max_context = static_cast<std::uint32_t>(std::atoi(v));
   const auto engine = nano::Engine::Create(*layout, options, &error);
   if (!engine) {
     std::fprintf(stderr, "engine failed: %s\n", error.c_str());
