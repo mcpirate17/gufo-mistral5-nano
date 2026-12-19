@@ -28,6 +28,11 @@
     "gufo_mistral5_nano": {
       "requires": []
     },
+    "gufo_mistral5_nano_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
     "gufo_mistral5_nano_text": {
       "requires": [
         "hip"
@@ -50,6 +55,14 @@
     "mistral5_nano_chat_check": {
       "requires": [
         "testing",
+        "linux"
+      ],
+      "role": "test"
+    },
+    "mistral5_nano_forward_check": {
+      "requires": [
+        "testing",
+        "hip",
         "linux"
       ],
       "role": "test"

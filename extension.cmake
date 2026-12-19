@@ -25,12 +25,31 @@ if(TARGET gufo_mistral5_nano)
   endif()
 endif()
 
-# Device side: provider registration and (to come) the engine.
+# Device side: the reference engine (weights, kernels, forward pass).
+gufo_extension_target(
+  NAME gufo_mistral5_nano_hip
+  SOURCES
+  LINK_LIBRARIES
+    gufo_mistral5_nano
+    gufo_ext_runtime
+    gufo_ext_core
+    gufo_ext_hip
+)
+if(TARGET gufo_mistral5_nano_hip)
+  gufo_extension_hip_sources(gufo_mistral5_nano_hip
+    SOURCES
+      src/engine.hip.cpp
+    OPTIONS -O3
+  )
+endif()
+
+# Provider registration and the prompt and bench drivers.
 gufo_extension_target(
   NAME gufo_mistral5_nano_text
   SOURCES
     src/provider.cpp
   LINK_LIBRARIES
+    gufo_mistral5_nano_hip
     gufo_mistral5_nano
     gufo_ext_runtime
     gufo_ext_core
@@ -82,3 +101,12 @@ if(TARGET mistral5_nano_chat_check)
   set_tests_properties(mistral5_nano.chat_check PROPERTIES
     LABELS "mistral5_nano;cpu;chat")
 endif()
+
+# Forward check: the engine against tools/reference/nano_ref.py outputs (and a
+# llama.cpp dump). Needs a GPU, a model and a reference directory.
+gufo_extension_target(
+  NAME mistral5_nano_forward_check
+  SOURCES tests/forward_check.cpp
+  LINK_LIBRARIES gufo_mistral5_nano_hip gufo_mistral5_nano gufo_ext_runtime
+    gufo_ext_core gufo_ext_hip
+)

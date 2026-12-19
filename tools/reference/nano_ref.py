@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Independent NumPy forward pass of Mistral 5 Nano, read straight from a GGUF.
 
-usage: nano_ref.py GGUF_PY_DIR MODEL.gguf ORACLE_DIR [n_layers]
+usage: nano_ref.py GGUF_PY_DIR MODEL.gguf ORACLE_DIR [n_layers [SAVE_DIR]]
 
 Runs the token ids in ORACLE_DIR/tokens.txt one sequence at a time and compares every layer's
 stream state and the final logits with the llama.cpp dump in ORACLE_DIR (tools/oracle).
+With SAVE_DIR it also writes its own results there (l_out-N.bin as [T, stream, n_embd]
+float32, logits.bin as [T, vocab]) for the engine check to compare with.
 Slow and simple on purpose: it is the specification the GPU engine is tested against.
 """
 import sys
@@ -151,6 +153,7 @@ def main():
     tokens = [int(x) for x in open(f"{oracle}/tokens.txt")]
     n_layer = m.kv("block_count") - m.kv("nextn_predict_layers")
     limit = int(sys.argv[4]) if len(sys.argv) > 4 else n_layer
+    save = sys.argv[5] if len(sys.argv) > 5 else None
     kv_heads = m.kv("attention.head_count_kv")
     ff = m.kv("feed_forward_length")
     ff_exp = m.kv("expert_feed_forward_length")
@@ -182,6 +185,8 @@ def main():
             else:
                 cur = relu_sqr(cur @ m.w(p + "ffn_up.weight").T) @ m.w(p + "ffn_down.weight").T
             streams = write(p + "hc_ffn_mix.weight", p + "hc_ffn_write.weight", cur)
+        if save:
+            streams.astype(np.float32).tofile(f"{save}/l_out-{il}.bin")
         ref = np.fromfile(f"{oracle}/l_out-{il}.0.bin", np.float32).reshape(T, -1, 3).transpose(0, 2, 1)
         err = np.abs(streams - ref).max() / np.abs(ref).max()
         worst = max(worst, err)
@@ -190,6 +195,8 @@ def main():
     if limit >= n_layer:
         x = read("hc_head_read.weight", "output_norm.weight")
         logits = x @ m.w("output.weight").T
+        if save:
+            logits.astype(np.float32).tofile(f"{save}/logits.bin")
         ref = np.fromfile(f"{oracle}/logits.bin", np.float32).reshape(T, -1)
         agree = (logits.argmax(1) == ref.argmax(1)).mean()
         print(f"logits max abs err {np.abs(logits - ref).max():.3e}  argmax agreement {agree:.3f}")

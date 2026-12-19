@@ -1,0 +1,76 @@
+#ifndef MISTRAL5_NANO_ENGINE_HPP_
+#define MISTRAL5_NANO_ENGINE_HPP_
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "model.hpp"
+
+namespace gufo::models::mistral5_nano {
+
+struct EngineOptions {
+  /// Tokens a session may hold. Without the lightning indexer the engine is
+  /// exact only up to `indexer_top_k` tokens, so larger values are refused.
+  std::uint32_t max_context{2048};
+  /// Tokens one forward pass processes at a time.
+  std::uint32_t chunk_tokens{128};
+  bool verbose{false};
+};
+
+/// Called after each trunk layer with the residual streams of the tokens of
+/// the current chunk, laid out [token][stream][embedding].
+using LayerObserver = std::function<void(
+    int layer, std::size_t first_token, std::size_t tokens,
+    std::span<const float> streams)>;
+
+/// The reference GPU engine: weights on the device and one plain forward pass
+/// that serves both prompt processing and token-by-token decoding. Written for
+/// agreement with tools/reference/nano_ref.py, not for speed.
+class Engine {
+public:
+  struct Impl;
+  /// Recurrent state, KV cache and position of one token sequence.
+  class Session {
+  public:
+    ~Session();
+    struct State;
+    explicit Session(std::unique_ptr<State> state);
+    std::unique_ptr<State> state;
+  };
+
+  /// Uploads the trunk's weights. Empty with `*error` set on failure. The
+  /// layout's mapping is only read during this call.
+  [[nodiscard]] static std::unique_ptr<Engine> Create(
+      const ModelLayout& layout, const EngineOptions& options,
+      std::string* error);
+  ~Engine();
+
+  [[nodiscard]] std::unique_ptr<Session> NewSession() const;
+  void Reset(Session& session) const;
+  [[nodiscard]] std::size_t Position(const Session& session) const;
+
+  /// Appends `tokens` to the session and returns logits: one row for the last
+  /// token, or one row per token with `all_logits`. Throws std::runtime_error
+  /// on a device failure, a token outside the vocabulary or a full context.
+  void Forward(Session& session, std::span<const std::uint32_t> tokens,
+               bool all_logits, std::vector<float>* logits,
+               const LayerObserver* observer = nullptr) const;
+
+  [[nodiscard]] const NanoConfig& config() const;
+  [[nodiscard]] std::uint32_t max_context() const;
+  /// Device bytes held by the weights.
+  [[nodiscard]] std::size_t weight_bytes() const;
+
+private:
+  explicit Engine(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace gufo::models::mistral5_nano
+
+#endif  // MISTRAL5_NANO_ENGINE_HPP_
