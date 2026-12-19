@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -153,6 +154,87 @@ __global__ void GemmKernel(const void* q, int rows, int cols, const float* x,
     if (lane == 0)
       y[static_cast<std::size_t>(ts[n]) * ystride + row] = sum;
   }
+}
+
+// Several matrix-vector products in one launch, for decoding one token: a wave
+// takes one row of one job. Each row's sum is the one the separate launches
+// compute (Gufo's quantized row dot, its Q8_0 row arithmetic, or GemmKernel's
+// float row), so the results do not change; only the launches do.
+enum GemvKind : int { kJobKQuant = 0, kJobQ8 = 1, kJobF32 = 2, kJobF16 = 3, kJobBF16 = 4 };
+struct GemvJob {
+  const void* a;
+  const float* x;
+  float* y;
+  int rows;
+  int cols;
+  int kind;
+  int gtype;
+};
+constexpr int kMaxGemvJobs = 4;
+struct GemvJobs {
+  GemvJob job[kMaxGemvJobs];
+  int count;
+};
+
+__launch_bounds__(128, 4) __global__ void MultiGemvKernel(GemvJobs jobs) {
+  const std::size_t lane = threadIdx.x & 31U;
+  std::size_t row = static_cast<std::size_t>(blockIdx.x) * 4U + (threadIdx.x >> 5U);
+  int j = 0;
+  while (j < jobs.count && row >= static_cast<std::size_t>(jobs.job[j].rows)) {
+    row -= static_cast<std::size_t>(jobs.job[j].rows);
+    ++j;
+  }
+  if (j >= jobs.count)
+    return;
+  const void* a = jobs.job[j].a;
+  const float* x = jobs.job[j].x;
+  const int cols = jobs.job[j].cols;
+  const int kind = jobs.job[j].kind;
+  float sum = 0.0F;
+  if (kind == kJobKQuant) {
+    sum = ::gufo::hip::QuantWarpBlockDot(
+        static_cast<::gufo::core::GgmlType>(jobs.job[j].gtype), a, row, x,
+        static_cast<std::size_t>(cols), lane, 0, 1);
+  } else if (kind == kJobQ8) {
+    const std::size_t num_blocks = static_cast<std::size_t>(cols) / ::gufo::hip::kQ8_0BlockSize;
+    const auto* blocks = static_cast<const ::gufo::hip::Q8_0Block*>(a) + row * num_blocks;
+    for (std::size_t b = lane; b < num_blocks; b += 32) {
+      const float* xb = x + b * ::gufo::hip::kQ8_0BlockSize;
+      const ::gufo::hip::Q8_0Block& w = blocks[b];
+      const float d = __half2float(w.d);
+      float dot = 0.0F;
+#pragma unroll
+      for (int i = 0; i < 32; ++i)
+        dot += static_cast<float>(w.qs[i]) * xb[i];
+      sum += d * dot;
+    }
+    for (int off = 16; off > 0; off >>= 1)
+      sum += __shfl_xor(sum, off);
+  } else {
+    for (int c = static_cast<int>(lane) * 8; c < cols; c += 256) {
+      float w[8];
+      if (kind == kJobF32) {
+        const float* p = static_cast<const float*>(a) + row * cols + c;
+        for (int i = 0; i < 8; ++i)
+          w[i] = p[i];
+      } else if (kind == kJobBF16) {
+        const std::uint16_t* p = static_cast<const std::uint16_t*>(a) + row * cols + c;
+        for (int i = 0; i < 8; ++i)
+          w[i] = BitsToFloat(static_cast<std::uint32_t>(p[i]) << 16U);
+      } else {
+        const _Float16* p = static_cast<const _Float16*>(a) + row * cols + c;
+        for (int i = 0; i < 8; ++i)
+          w[i] = static_cast<float>(p[i]);
+      }
+      const float* xp = x + c;
+      for (int i = 0; i < 8; ++i)
+        sum = __builtin_fmaf(w[i], xp[i], sum);
+    }
+    for (int off = 16; off > 0; off >>= 1)
+      sum += __shfl_xor(sum, off);
+  }
+  if (lane == 0)
+    jobs.job[j].y[row] = sum;
 }
 
 // streams[t][s] = embedding row of token t, for every stream. kNative is Q8_0.
@@ -1415,6 +1497,7 @@ struct Engine::Impl {
   // Batched path.
   static constexpr int kBatchPad = 16;
   bool batched{false};
+  bool multi_gemv{std::getenv("NANO_NO_MULTI_GEMV") == nullptr};
   int bpad{0};
   // The stream the forward pass launches on; null is the default stream.
   hipStream_t queue{nullptr};
@@ -1882,6 +1965,34 @@ struct Engine::Impl {
 #undef NANO_GEMM
   }
 
+  struct GemvArg {
+    const DevMat* m;
+    const float* x;
+    float* y;
+  };
+  // One launch for several products of one token (see MultiGemvKernel).
+  void MultiGemv(std::initializer_list<GemvArg> args) const {
+    GemvJobs jobs{};
+    std::size_t rows = 0;
+    for (const GemvArg& arg : args) {
+      GemvJob& job = jobs.job[jobs.count++];
+      job.a = arg.m->q;
+      job.x = arg.x;
+      job.y = arg.y;
+      job.rows = arg.m->rows;
+      job.cols = arg.m->cols;
+      job.gtype = arg.m->gtype;
+      if (arg.m->fmt == kNative) {
+        job.kind = arg.m->gtype == static_cast<int>(::gufo::core::GgmlType::kQ8_0)
+                       ? kJobQ8 : kJobKQuant;
+      } else {
+        job.kind = arg.m->fmt == kF32 ? kJobF32 : (arg.m->fmt == kBF16 ? kJobBF16 : kJobF16);
+      }
+      rows += static_cast<std::size_t>(arg.m->rows);
+    }
+    MultiGemvKernel<<<dim3(Blocks(rows, 4)), dim3(128), 0, queue>>>(jobs);
+  }
+
   // Applies the write of `upd` (+ `upd2`) through (mix, w), when upd is not
   // null, and then the reads layer `next` starts with: its mixer input and,
   // before a routed feed-forward, the router input. Past the last layer the
@@ -1960,7 +2071,12 @@ struct Engine::Impl {
     // q, k, v and the output gate side by side.
     const int stride = l.qkv.rows;
     const int gate_stride = l.ab.rows;
-    Mul(l.qkv, cur, wide_a, n_tokens, true);
+    const bool one = !batched && n_tokens == 1 && multi_gemv;
+    if (one) {
+      MultiGemv({{&l.qkv, cur, wide_a}, {&l.ab, cur, beta}});
+    } else {
+      Mul(l.qkv, cur, wide_a, n_tokens, true);
+    }
     prof.Mark(kStGdnProj);
     const std::size_t n = static_cast<std::size_t>(n_tokens) * channels;
     const int vectors = groups * (1 + updates);
@@ -1988,7 +2104,8 @@ struct Engine::Impl {
     }
     prof.Mark(kStGdnConv);
     // `cur` is still the input quantized last on the batched path.
-    Mul(l.ab, cur, beta, n_tokens, false);
+    if (!one)
+      Mul(l.ab, cur, beta, n_tokens, false);
     prof.Mark(kStGdnAB);
     const dim3 step_grid(Blocks(static_cast<std::size_t>(groups) * value * 4, 256));
     if (fused) {
@@ -2019,6 +2136,11 @@ struct Engine::Impl {
     const int past = static_cast<int>(st.position);
     float* keys = st.keys[il] + static_cast<std::size_t>(past) * head_width;
     float* values = st.values[il] + static_cast<std::size_t>(past) * head_width;
+    const bool one = !batched && n_tokens == 1 && multi_gemv;
+    if (one) {
+      MultiGemv({{&l.wq, cur, attn_q}, {&l.wk, cur, keys}, {&l.wv, cur, values},
+                 {&l.idx_k, cur, idx_tmp}});
+    } else {
     Mul(l.wq, cur, attn_q, n_tokens, true);
     if (batched) {
       // The cache has no room for the padded rows.
@@ -2038,6 +2160,7 @@ struct Engine::Impl {
     // Indexer keys of the new tokens: LayerNorm(indexer k . x). `cur` is still
     // the input quantized last on the batched path.
     Mul(l.idx_k, cur, idx_tmp, n_tokens, false);
+    }
     hipLaunchKernelGGL(LayerNormKernel, dim3(static_cast<unsigned>(n_tokens)),
                        dim3(kWideBlock), 0, queue, idx_tmp, idx_dim,
                        st.index[il] + static_cast<std::size_t>(past) * idx_dim,
@@ -2167,14 +2290,21 @@ struct Engine::Impl {
   }
 
   void Moe(const LayerWeights& l, int n_tokens) const {
-    Gemm(l.gate_inp, routed, width, route_logits, experts, n_tokens);
+    const bool one = !batched && n_tokens == 1 && multi_gemv;
+    if (one) {
+      MultiGemv({{&l.gate_inp, routed, route_logits}, {&l.latent_down, routed, latent_in},
+                 {&l.up_shexp, cur, wide_a}});
+    } else {
+      Gemm(l.gate_inp, routed, width, route_logits, experts, n_tokens);
+    }
     hipLaunchKernelGGL(RouteKernel,
                        dim3(static_cast<unsigned>(experts / kRouteBlock),
                             static_cast<unsigned>(n_tokens)),
                        dim3(kRouteBlock), 0, queue, route_logits, l.probs_bias,
                        route_ids, route_weights, experts, used);
     prof.Mark(kStRoute);
-    Mul(l.latent_down, routed, latent_in, n_tokens, true);
+    if (!one)
+      Mul(l.latent_down, routed, latent_in, n_tokens, true);
     prof.Mark(kStLatentDown);
     const int hidden = l.up_exps.rows;
     if (batched) {
@@ -2212,13 +2342,19 @@ struct Engine::Impl {
                        latent, config.expert_weights_scale,
                        config.expert_weights_norm ? 1 : 0);
     prof.Mark(kStExpCombine);
+    // Shared full-width expert; the stream write adds `update2` to the routed
+    // result.
+    const int shared = l.up_shexp.rows;
+    if (one) {
+      ReluSquare(wide_a, static_cast<std::size_t>(shared));
+      MultiGemv({{&l.latent_up, latent_out, update}, {&l.down_shexp, wide_a, update2}});
+      prof.Mark(kStShared);
+      return;
+    }
     Mul(l.latent_up, latent_out, update, n_tokens, true);
     prof.Mark(kStLatentUp);
-    // Shared full-width expert.
-    const int shared = l.up_shexp.rows;
     Mul(l.up_shexp, cur, wide_a, n_tokens, true);
     ReluSquare(wide_a, static_cast<std::size_t>(n_tokens) * shared);
-    // The stream write adds `update2` to the routed result.
     Mul(l.down_shexp, wide_a, update2, n_tokens, true);
     prof.Mark(kStShared);
   }
