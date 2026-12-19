@@ -74,7 +74,12 @@ makes the serving runner print, every 512 decoded tokens, the host time per toke
 selecting, in the forward pass, in its checks, in the cache guard and outside the runner.
 `NANO_FULL_ROW_SAMPLING=1` makes the runner hand the sampler the whole logit row instead
 of the tokens min-p can keep; with a seed the two give the same text, which is the check
-for that shortcut. The device target links
+for that shortcut (`gufo bench` and `gufo prompt` take the same shortcut, `src/select.cpp`).
+`NANO_NO_MULTI_GEMV=1` decodes with one launch per projection instead of one per group
+(same results). `NANO_FREE_AFTER_CALL=1` lets the runner sample freely after a tool call,
+which shows what its guard removes; `tools/chat/toolcall_test.py [URL]` sends 40 tool
+requests (single, parallel, streamed) to a running server and counts calls, malformed
+arguments and content beside a call. The device target links
 `gufo::qwen_family` for Gufo's quantized GEMV and WMMA GEMM, an experimental surface.
 
 Conversations marked `expect_difference` must differ from llama.cpp; the reasons are in

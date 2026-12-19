@@ -66,9 +66,16 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       llama.cpp's order is unspecified (no such pair in this vocabulary was looked for).
       `gufo bench` and `gufo prompt` drivers done (M3), with UTF-8 holdback in the prompt
       driver. The serving runner is `src/runner.{hpp,cpp}` (M7, M8).
-- [~] M5 batched prefill. Target 3000 tok/s; measured 814 tok/s at 512 tokens and 1017 at
-      2048 (`gufo bench`, dense-Q4K file; llama.cpp about 540), 163 at 28 tokens and 714
-      for 512 tokens at depth 1024; before this round 352, 295, 54 and 248. Done:
+- [~] M5 batched prefill. Target 3000 tok/s; measured 877 +- 1 tok/s at 512 tokens and
+      1083 +- 37 at 2048 (`gufo bench`, dense-Q4K file, three repetitions; llama.cpp about
+      540), 167 at 28 tokens; with context, 2048 tokens at depth 4096: 911, 16,384: 796,
+      61,000: 523. Round four (from 806, 994 and 868 / 751 / 501): the routed experts' up
+      product writes its hidden rows as int8 with their block scales (a wave's 32 rows are
+      one activation block of the down product), so the float rows, 335 MB per layer and
+      2048-token chunk, are neither written nor read back and the quantize launch is gone;
+      the down product stages 16 column blocks per barrier instead of 8 (0.21 to 0.18 ms
+      per token). Both give the same values as before. Earlier rounds measured 814 and
+      1017, and before those 352 and 295. Done:
       `Engine::Path::kBatched` quantizes activations to 8 bits per 32-value block and runs
       Gufo's WMMA GEMM (`gufo::qwen_family`, experimental) on the Q4_K/Q6_K/Q8_0 matrices
       over batches padded to 16 tokens (the delta net's beta and alpha included). Routed
@@ -157,10 +164,46 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       llama.cpp accepted 33 to 57% of drafted tokens on this model and was slower with
       drafts (30 to 36 tok/s against 37.2). It would also need exact two-token GEMV
       kernels. Not recommended now.
-      Found while checking, not fixed (serving, M7): after a tool call the model
-      sometimes writes a few more tokens before it stops, and they arrive as `content`
-      beside the call (`"\n```"`, `"\n</invoke>"`; 3 of 7 requests tried).
+      Round four (decode): 47.3 tok/s at 128 tokens and 47.2 at 600, greedy; with
+      temperature 1.0 and min-p 0.005, 46.7 and 46.6 (the drivers now sample compact rows
+      as the runner does, `src/select.cpp`; whole rows gave 43.8). With context (three
+      repetitions): depth 4096: 45.3; 16,384: 44.6; 61,000: 42.0. Served eval (same command as
+      before, label `-r4final`): 24/24, 69,072 completion tokens in 25.6 minutes, 45.0
+      tok/s overall, 42.3 to 45.9 per request (round three: 44.2; llama.cpp 33.7 and 36.2).
+      Done: when one token is decoded, the products of a layer that are ready together go
+      out as one launch (`MultiGemvKernel`, a wave per row of any of up to four matrices):
+      a delta-net layer's stacked q/k/v/gate with its beta/alpha; an attention layer's q,
+      k, v and indexer key; a routed layer's router, latent-down and shared-up, and later
+      its latent-up and shared-down. Rows are computed by the same code as before (Gufo's
+      quantized row dot, its Q8_0 row sum, the float row), so chunked, token-by-token and
+      one-pass runs still agree bit for bit; 143 fewer launches per token gave 2.2%
+      (46.2 to 47.2), about 3 microseconds each.
+      Measured this round, and why the earlier estimate of the floor was too low: a
+      launch that does nothing costs 2.2 microseconds, so the roughly 450 launches left
+      are about 1 ms. Gufo's Q4_K row dot reaches 191 GB/s on a delta-net projection
+      stack (32 MB) and 200 with four stacks in one launch, 160 on a 7 MB matrix (191
+      with four), against 228 for the Q6_K output head: Q4_K holds more weights per byte
+      and is not purely bandwidth-bound. At those rates the 3.55 GB a token reads take
+      about 17.5 ms, not 15.3, against 21.2 ms measured; the rest is the kernels that
+      read no weights (stream steps, delta-net steps, attention and indexer scoring at
+      depth, expert combine: about 2.5 ms) and launch cost. A faster exact Q4_K row dot
+      would be the next real gain; it would be Gufo's kernel, not this extension's.
 - [~] M7 chat template, tool dialect, reasoning tags, sampling defaults; `gufo serve`.
+      Tool calls end the turn (round four). Mistral's format ends a call with its JSON
+      object, and llama.cpp's grammar for this template admits only further calls after
+      one; the host's call grammar needs a closing literal (a newline) and then admits
+      text. The model, which never saw that newline, wrote text after it: with the guard
+      off (`NANO_FREE_AFTER_CALL=1`), 30 of 40 requests returned content beside the call
+      (code fences, a repeated JSON object, `</invoke>`), 2 ran to the token cap and 5
+      returned the wrong number of calls. The runner now follows the generated call
+      (header, JSON depth, closing literal); once the object has closed only the closing
+      literal, `[TOOL_CALLS]` and EOS can be selected, and the token after the literal is
+      chosen from the logits before it, the position the model's own format ends on.
+      `tools/chat/toolcall_test.py`: 40 of 40 requests (30 single over five tools, 10
+      asking for two or three parallel calls, half streamed) return the expected number
+      of calls with valid JSON arguments and finish reason `tool_calls`; none has content
+      after a call (one has a sentence before its calls, which the format allows). Not
+      tried: `tool_choice` required or a named tool, a response format beside tools.
       Chat rendering done (`src/chat_template.{hpp,cpp}`): a `ChatRequest` straight to ids
       (system/developer, user, assistant with thoughts and tool calls, tool results, tool
       list, reasoning effort in `[MODEL_SETTINGS]`). The template in the GGUF is byte-equal
