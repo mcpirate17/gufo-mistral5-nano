@@ -24,8 +24,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
+#include <cmath>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -567,6 +574,140 @@ const NanoState& Require(const g::TextRunnerState& state) {
   return *nano;
 }
 
+// Host-side time per decoded token, printed every 512 tokens when
+// NANO_PROFILE is set: selection (the sampler), the forward pass, the checks
+// around it, and the time outside the runner between two tokens.
+struct RunnerProfile {
+  enum { kSelect, kForward, kChecks, kOutside, kGuard, kCount };
+  bool on{std::getenv("NANO_RUNNER_PROFILE") != nullptr};
+  double seconds[kCount]{};
+  std::size_t tokens{0};
+  std::chrono::steady_clock::time_point last{};
+  bool have_last{false};
+  static std::chrono::steady_clock::time_point Now() {
+    return std::chrono::steady_clock::now();
+  }
+  void Add(int what, std::chrono::steady_clock::time_point from) {
+    seconds[what] += std::chrono::duration<double>(Now() - from).count();
+  }
+  void Enter() {
+    if (on && have_last)
+      Add(kOutside, last);
+  }
+  void Leave() {
+    if (on) {
+      last = Now();
+      have_last = true;
+    }
+  }
+  void Token() {
+    if (!on || ++tokens % 512 != 0)
+      return;
+    const double n = 512.0;
+    std::fprintf(stderr,
+                 "[nano runner profile] per token: select %.3f ms, forward %.3f ms, "
+                 "checks %.3f ms, cache guard %.3f ms, outside %.3f ms\n",
+                 1e3 * seconds[kSelect] / n, 1e3 * seconds[kForward] / n,
+                 1e3 * seconds[kChecks] / n, 1e3 * seconds[kGuard] / n,
+                 1e3 * seconds[kOutside] / n);
+    for (double& v : seconds)
+      v = 0.0;
+  }
+};
+
+// One pass over a logit row: its largest value (NaN ignored) and whether it
+// holds a NaN or +inf.
+struct RowScan {
+  float maximum{-std::numeric_limits<float>::infinity()};
+  bool nonfinite{false};
+};
+
+RowScan ScanRowScalar(const float* p, std::size_t n, RowScan scan) {
+  for (std::size_t i = 0; i < n; ++i) {
+    std::uint32_t bits;
+    std::memcpy(&bits, p + i, sizeof(bits));
+    scan.nonfinite = scan.nonfinite || (bits & 0x7fffffffU) > 0x7f800000U ||
+                     bits == 0x7f800000U;
+    scan.maximum = p[i] > scan.maximum ? p[i] : scan.maximum;
+  }
+  return scan;
+}
+
+#if defined(__x86_64__)
+__attribute__((target("avx2"))) RowScan ScanRowAvx2(const float* p, std::size_t n) {
+  __m256 best = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
+  __m256i bad = _mm256_setzero_si256();
+  const __m256i magnitude = _mm256_set1_epi32(0x7fffffff);
+  const __m256i infinity = _mm256_set1_epi32(0x7f800000);
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const __m256 v = _mm256_loadu_ps(p + i);
+    best = _mm256_max_ps(v, best);  // keeps `best` when v is NaN
+    const __m256i bits = _mm256_castps_si256(v);
+    bad = _mm256_or_si256(
+        bad, _mm256_or_si256(
+                 _mm256_cmpgt_epi32(_mm256_and_si256(bits, magnitude), infinity),
+                 _mm256_cmpeq_epi32(bits, infinity)));
+  }
+  float lanes[8];
+  _mm256_storeu_ps(lanes, best);
+  RowScan scan;
+  for (const float v : lanes)
+    scan.maximum = v > scan.maximum ? v : scan.maximum;
+  scan.nonfinite = _mm256_testz_si256(bad, bad) == 0;
+  return ScanRowScalar(p + i, n - i, scan);
+}
+
+// Appends, in order, the entries of the row that are >= floor.
+__attribute__((target("avx2"))) void CollectAvx2(
+    const float* p, std::size_t n, float floor,
+    std::vector<g::TextRunnerToken>* ids, std::vector<float>* values) {
+  const __m256 f = _mm256_set1_ps(floor);
+  std::size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    auto mask = static_cast<unsigned>(
+        _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(p + i), f, _CMP_GE_OQ)));
+    while (mask != 0) {
+      const auto k = static_cast<std::size_t>(__builtin_ctz(mask));
+      mask &= mask - 1;
+      ids->push_back(static_cast<g::TextRunnerToken>(i + k));
+      values->push_back(p[i + k]);
+    }
+  }
+  for (; i < n; ++i) {
+    if (p[i] >= floor) {
+      ids->push_back(static_cast<g::TextRunnerToken>(i));
+      values->push_back(p[i]);
+    }
+  }
+}
+#endif
+
+RowScan ScanRow(const std::vector<float>& row) {
+#if defined(__x86_64__)
+  if (__builtin_cpu_supports("avx2"))
+    return ScanRowAvx2(row.data(), row.size());
+#endif
+  return ScanRowScalar(row.data(), row.size(), {});
+}
+
+void CollectAtLeast(const std::vector<float>& row, float floor,
+                    std::vector<g::TextRunnerToken>* ids,
+                    std::vector<float>* values) {
+#if defined(__x86_64__)
+  if (__builtin_cpu_supports("avx2")) {
+    CollectAvx2(row.data(), row.size(), floor, ids, values);
+    return;
+  }
+#endif
+  for (std::size_t i = 0; i < row.size(); ++i) {
+    if (row[i] >= floor) {
+      ids->push_back(static_cast<g::TextRunnerToken>(i));
+      values->push_back(row[i]);
+    }
+  }
+}
+
 class NanoRunner final : public g::HipTextModelRunner {
  public:
   NanoRunner(std::shared_ptr<Engine> engine, text::Tokenizer tokenizer,
@@ -727,12 +868,17 @@ class NanoRunner final : public g::HipTextModelRunner {
       sampling::SamplerState& sampler) const override {
     NanoSlot& slot = Require(state).slot();
     if (engine_->Position(*slot.session) >= max_context_)
-      return {.stop = true, .piece = {}};
+      return {.stop = true, .token = {}, .piece = {}, .logprobs = {}};
     if (slot.logits.empty())
       throw std::runtime_error("mistral5-nano token selection has no logits");
-    const auto token = static_cast<g::TextRunnerToken>(sampler.Sample(slot.logits));
+    profile_.Enter();
+    const auto begin = RunnerProfile::Now();
+    const auto token = Select(slot.logits, sampler);
     const bool stop = state.stop_at_eos() &&
                       static_cast<std::int32_t>(token) == tokenizer_.eos_id();
+    if (profile_.on)
+      profile_.Add(RunnerProfile::kSelect, begin);
+    profile_.Leave();
     return {.stop = stop,
             .token = token,
             .piece = stop ? std::string{}
@@ -748,19 +894,38 @@ class NanoRunner final : public g::HipTextModelRunner {
   void Advance(g::TextRunnerState& state,
                g::TextRunnerToken token) const override {
     NanoSlot& slot = Require(state).slot();
+    profile_.Enter();
+    auto begin = RunnerProfile::Now();
     const std::size_t position = engine_->Position(*slot.session);
     slot.BeforeWrite(position, position + 1);
+    if (profile_.on) {
+      profile_.Add(RunnerProfile::kGuard, begin);
+      begin = RunnerProfile::Now();
+    }
+    // The row is reused: the pass overwrites all of it.
+    std::vector<float> logits = std::move(slot.logits);
     slot.logits.clear();
-    std::vector<float> logits;
     const std::uint32_t one[] = {token};
+    if (profile_.on) {
+      profile_.Add(RunnerProfile::kChecks, begin);
+      begin = RunnerProfile::Now();
+    }
     try {
       engine_->Forward(*slot.session, one, false, &logits);
     } catch (...) {
       state.Invalidate();
       throw;
     }
+    if (profile_.on) {
+      profile_.Add(RunnerProfile::kForward, begin);
+      begin = RunnerProfile::Now();
+    }
     CheckFinite(state, logits);
     slot.logits = std::move(logits);
+    if (profile_.on)
+      profile_.Add(RunnerProfile::kChecks, begin);
+    profile_.Token();
+    profile_.Leave();
   }
   [[nodiscard]] std::size_t CheckpointPosition(
       const g::TextRunnerState& state) const override {
@@ -777,16 +942,50 @@ class NanoRunner final : public g::HipTextModelRunner {
       return {};
     return std::string(tokenizer_.Piece(id, true));
   }
+  // The token the sampler draws from `logits`. With plain temperature and
+  // min-p sampling (Nano's defaults) the sampler only keeps tokens within
+  // temperature * ln(min_p) of the best logit, sums their weights in token
+  // order and walks them in token order, so it draws the same token, from the
+  // same random number, when it is given just those tokens in that order. A
+  // row of 262,144 logits then costs two passes here instead of the sampler's
+  // exponentials, sums and divisions over all of them. Every other
+  // configuration, and any state that fixes the next token, takes the whole
+  // row.
+  [[nodiscard]] g::TextRunnerToken Select(const std::vector<float>& logits,
+                                          sampling::SamplerState& sampler) const {
+    const sampling::SamplingConfig& c = sampler.config();
+    const bool compact =
+        c.temperature > 0.0F && c.top_k == 0 && c.top_p == 1.0F &&
+        c.min_p > 0.0F && c.min_p < 1.0F && c.min_keep <= 1 &&
+        !c.penalties_enabled() && sampler.penalties().empty() &&
+        !sampler.HasConstraint() && !sampler.ForcedToken() &&
+        !sampler.SaveDrawState().pending &&
+        std::getenv("NANO_FULL_ROW_SAMPLING") == nullptr;
+    if (!compact)
+      return static_cast<g::TextRunnerToken>(sampler.Sample(logits));
+    const float maximum = ScanRow(logits).maximum;
+    // The sampler's threshold, less a margin: a token just under the
+    // threshold gets a zero weight there, which changes nothing.
+    const double threshold = static_cast<double>(maximum) +
+                             static_cast<double>(c.temperature) *
+                                 std::log(static_cast<double>(c.min_p));
+    const auto floor = static_cast<float>(threshold - 1.0e-2);
+    if (!(maximum <= std::numeric_limits<float>::max()) || !(floor < maximum))
+      return static_cast<g::TextRunnerToken>(sampler.Sample(logits));
+    thread_local std::vector<g::TextRunnerToken> kept_ids_;
+    thread_local std::vector<float> kept_logits_;
+    kept_ids_.clear();
+    kept_logits_.clear();
+    // +inf was excluded above; NaN fails the comparison, as the sampler skips
+    // it.
+    CollectAtLeast(logits, floor, &kept_ids_, &kept_logits_);
+    const auto index = static_cast<std::size_t>(sampler.Sample(kept_logits_));
+    return kept_ids_.at(index);
+  }
   static void CheckFinite(g::TextRunnerState& state,
                           const std::vector<float>& logits) {
-    // The largest logit is finite unless the pass diverged.
-    float best = -3.0e38F;
-    bool nan = false;
-    for (const float v : logits) {
-      nan = nan || v != v;
-      best = v > best ? v : best;
-    }
-    if (nan || best > 3.0e38F || logits.empty()) {
+    // The largest logit is finite unless the pass diverged: no NaN, no +inf.
+    if (logits.empty() || ScanRow(logits).nonfinite) {
       state.Invalidate();
       throw sampling::NonfiniteLogits("mistral5-nano produced nonfinite logits");
     }
@@ -811,6 +1010,7 @@ class NanoRunner final : public g::HipTextModelRunner {
   }
 
   std::shared_ptr<Engine> engine_;
+  mutable RunnerProfile profile_;
   text::Tokenizer tokenizer_;
   std::optional<text::ChatTemplate> chat_;
   std::uint32_t max_context_;

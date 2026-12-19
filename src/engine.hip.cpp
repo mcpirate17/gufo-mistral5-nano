@@ -277,9 +277,42 @@ __global__ void ConvKernel(const float* history, const float* input,
     const int r = t + k - (taps - 1);
     const float value = r < 0 ? history[(r + taps - 1) * static_cast<std::size_t>(channels) + c]
                               : input[r * static_cast<std::size_t>(stride) + c];
-    sum += value * kernel[c * taps + k];
+    sum = __builtin_fmaf(value, kernel[c * taps + k], sum);
   }
   out[index] = sum * Sigmoid(sum);
+}
+
+// ConvKernel, ConvHistoryKernel and L2NormKernel for one token in one launch:
+// a block per 128 channels, each thread convolving its channel, shifting that
+// channel's history in place and, in the first `vectors` blocks (the queries
+// and keys), joining the block's L2 normalization. Every sum runs in the
+// order of the three kernels, so the results are theirs bit for bit.
+__global__ void DeltaFrontKernel(float* history, const float* input,
+                                 const float* kernel, float* out, int channels,
+                                 int taps, int vectors, float eps) {
+  __shared__ float acc[128];
+  const int tid = static_cast<int>(threadIdx.x);
+  const std::size_t c = blockIdx.x * static_cast<std::size_t>(128) + tid;
+  const int keep = taps - 1;
+  const float x = input[c];
+  float sum = 0.0F;
+  float h[8];
+  for (int k = 0; k < keep; ++k) {
+    h[k] = history[k * static_cast<std::size_t>(channels) + c];
+    sum = __builtin_fmaf(h[k], kernel[c * taps + k], sum);
+  }
+  sum = __builtin_fmaf(x, kernel[c * taps + keep], sum);
+  for (int k = 0; k + 1 < keep; ++k)
+    history[k * static_cast<std::size_t>(channels) + c] = h[k + 1];
+  history[(keep - 1) * static_cast<std::size_t>(channels) + c] = x;
+  const float value = sum * Sigmoid(sum);
+  if (static_cast<int>(blockIdx.x) >= vectors) {
+    out[c] = value;
+    return;
+  }
+  acc[tid] = value * value;
+  NANO_REDUCE_SUM(acc, 128)
+  out[c] = value / sqrtf(acc[0] + eps);
 }
 
 // The history after this chunk: the last taps-1 rows of [history; input].
@@ -317,13 +350,20 @@ __global__ void L2NormKernel(float* x, int stride, int vectors, int width,
 // four adjacent lanes share one row, each keeping a quarter of it in
 // registers. `mixed` holds, per token, the normalized queries [h][d], the
 // normalized keys [r][h][d] and the values [r][h][v].
+//
+// With kGate (one token, v = 64 so a block is one group) the kernel also
+// applies DeltaGateKernel: out = rms_norm_per_group(out * silu(gate)) * norm,
+// summed in that kernel's order.
+template <bool kGate>
 __global__ void DeltaStepKernel(const float* mixed, const float* beta_raw,
                                 const float* alpha_raw, int gate_stride,
                                 const float* dt_bias,
                                 const float* a, float* state, float* out,
-                                int n_tokens, int channels, int h, int v, int r) {
+                                int n_tokens, int channels, int h, int v, int r,
+                                const float* gate, const float* norm, float eps) {
   constexpr int kD = 128;
   constexpr int kSeg = 32;
+  __shared__ float acc[64];
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int row = index >> 2;
   const int seg = index & 3;
@@ -362,8 +402,28 @@ __global__ void DeltaStepKernel(const float* mixed, const float* beta_raw,
       read = __builtin_fmaf(s[i], query[i], read);
     read += __shfl_xor(read, 1);
     read += __shfl_xor(read, 2);
-    if (seg == 0)
-      out[static_cast<std::size_t>(t) * h * v + row] = read * inv;
+    if (!kGate) {
+      if (seg == 0)
+        out[static_cast<std::size_t>(t) * h * v + row] = read * inv;
+      continue;
+    }
+    float value = 0.0F;
+    if (seg == 0) {
+      const float g = gate[head * v + j];
+      value = (read * inv) * g * Sigmoid(g);
+      acc[j] = value * value;
+    }
+    for (int step = 32; step > 0; step >>= 1) {
+      __syncthreads();
+      if (seg == 0 && j < step)
+        acc[j] += acc[j + step];
+    }
+    __syncthreads();
+    if (seg == 0) {
+      out[static_cast<std::size_t>(t) * h * v + row] =
+          value / sqrtf(acc[0] / static_cast<float>(v) + eps) * norm[head * v + j];
+    }
+    __syncthreads();
   }
   for (int i = 0; i < kSeg; ++i)
     sp[i] = s[i];
@@ -1822,34 +1882,52 @@ struct Engine::Impl {
     Mul(l.qkv, cur, wide_a, n_tokens, true);
     prof.Mark(kStGdnProj);
     const std::size_t n = static_cast<std::size_t>(n_tokens) * channels;
-    hipLaunchKernelGGL(ConvKernel, dim3(Blocks(n, 256)), dim3(256), 0, nullptr,
-                       st.history[il], wide_a, stride, l.conv, wide_b, channels,
-                       taps, n_tokens);
-    const std::size_t hist = static_cast<std::size_t>(taps - 1) * channels;
-    hipLaunchKernelGGL(ConvHistoryKernel, dim3(Blocks(hist, 256)), dim3(256), 0,
-                       nullptr, st.history[il], wide_a, stride, history_next,
-                       channels, taps, n_tokens);
-    NANO_HIP(hipMemcpyAsync(st.history[il], history_next, hist * sizeof(float),
-                            hipMemcpyDeviceToDevice, nullptr));
     const int vectors = groups * (1 + updates);
-    hipLaunchKernelGGL(L2NormKernel,
-                       dim3(static_cast<unsigned>(n_tokens * vectors)), dim3(128),
-                       0, nullptr, wide_b, channels, vectors, key, 1e-6F);
+    // One token: the three steps in one launch, and the gate with the step.
+    const bool fused = n_tokens == 1 && key == 128 && value == 64 &&
+                       channels % 128 == 0 && taps <= 8;
+    if (fused) {
+      hipLaunchKernelGGL(DeltaFrontKernel,
+                         dim3(static_cast<unsigned>(channels / 128)), dim3(128), 0,
+                         nullptr, st.history[il], wide_a, l.conv, wide_b, channels,
+                         taps, vectors, 1e-6F);
+    } else {
+      hipLaunchKernelGGL(ConvKernel, dim3(Blocks(n, 256)), dim3(256), 0, nullptr,
+                         st.history[il], wide_a, stride, l.conv, wide_b, channels,
+                         taps, n_tokens);
+      const std::size_t hist = static_cast<std::size_t>(taps - 1) * channels;
+      hipLaunchKernelGGL(ConvHistoryKernel, dim3(Blocks(hist, 256)), dim3(256), 0,
+                         nullptr, st.history[il], wide_a, stride, history_next,
+                         channels, taps, n_tokens);
+      NANO_HIP(hipMemcpyAsync(st.history[il], history_next, hist * sizeof(float),
+                              hipMemcpyDeviceToDevice, nullptr));
+      hipLaunchKernelGGL(L2NormKernel,
+                         dim3(static_cast<unsigned>(n_tokens * vectors)), dim3(128),
+                         0, nullptr, wide_b, channels, vectors, key, 1e-6F);
+    }
     prof.Mark(kStGdnConv);
     // `cur` is still the input quantized last on the batched path.
     Mul(l.ab, cur, beta, n_tokens, false);
     prof.Mark(kStGdnAB);
-    hipLaunchKernelGGL(DeltaStepKernel,
-                       dim3(Blocks(static_cast<std::size_t>(groups) * value * 4, 256)),
-                       dim3(256), 0, nullptr, wide_b, beta,
-                       beta + static_cast<std::size_t>(updates) * groups,
-                       gate_stride, l.ssm_dt, l.ssm_a, st.delta[il], delta_out,
-                       n_tokens, channels, groups, value, updates);
-    prof.Mark(kStGdnStep);
-    hipLaunchKernelGGL(DeltaGateKernel,
-                       dim3(static_cast<unsigned>(n_tokens * groups)), dim3(64), 0,
-                       nullptr, delta_out, wide_a + channels, stride, l.ssm_norm,
-                       config.rms_norm_epsilon, groups, value);
+    const dim3 step_grid(Blocks(static_cast<std::size_t>(groups) * value * 4, 256));
+    if (fused) {
+      DeltaStepKernel<true><<<step_grid, dim3(256)>>>(
+          wide_b, beta, beta + static_cast<std::size_t>(updates) * groups,
+          gate_stride, l.ssm_dt, l.ssm_a, st.delta[il], delta_out, n_tokens,
+          channels, groups, value, updates, wide_a + channels, l.ssm_norm,
+          config.rms_norm_epsilon);
+      prof.Mark(kStGdnStep);
+    } else {
+      DeltaStepKernel<false><<<step_grid, dim3(256)>>>(
+          wide_b, beta, beta + static_cast<std::size_t>(updates) * groups,
+          gate_stride, l.ssm_dt, l.ssm_a, st.delta[il], delta_out, n_tokens,
+          channels, groups, value, updates, nullptr, nullptr, 0.0F);
+      prof.Mark(kStGdnStep);
+      hipLaunchKernelGGL(DeltaGateKernel,
+                         dim3(static_cast<unsigned>(n_tokens * groups)), dim3(64), 0,
+                         nullptr, delta_out, wide_a + channels, stride, l.ssm_norm,
+                         config.rms_norm_epsilon, groups, value);
+    }
     prof.Mark(kStGdnGate);
     Mul(l.wo, delta_out, update, n_tokens, true);
     prof.Mark(kStGdnOut);
