@@ -77,7 +77,8 @@ of the tokens min-p can keep; with a seed the two give the same text, which is t
 for that shortcut (`gufo bench` and `gufo prompt` take the same shortcut, `src/select.cpp`).
 `NANO_NO_MULTI_GEMV=1` decodes with one launch per projection instead of one per group
 (same results). `NANO_FREE_AFTER_CALL=1` lets the runner sample freely after a tool call,
-which shows what its guard removes; `tools/chat/toolcall_test.py [URL]` sends 40 tool
+which shows what its guard removes; `NANO_FREE_CONTROL=1` likewise lifts the rule that
+control tokens invalid where the output stands are never selectable; `tools/chat/toolcall_test.py [URL]` sends 40 tool
 requests (single, parallel, streamed) to a running server and counts calls, malformed
 arguments and content beside a call. The device target links
 `gufo::qwen_family` for Gufo's quantized GEMV and WMMA GEMM, an experimental surface.

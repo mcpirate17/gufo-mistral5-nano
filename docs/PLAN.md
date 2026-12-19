@@ -276,6 +276,25 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       30.9 min and 73,848 in 34.0 min, 33.7 and 36.2 tok/s). That run predates the
       one-token value mix above, when decode at depth fell to about 30 tok/s. Current
       numbers, with context too, are under M6.
+- [x] Control tokens in served output (found after go-live): a request with no tools
+      answered with `[TOOL_CALLS]` and its reasoning as content. Cause: the runner's
+      tool-call tracker was cleared only in `Prefill`, and a request whose whole prompt
+      is a cached frontier (`prefill_tokens: 0`) never prefills. After a request that
+      ended in a tool call the after-call guard was still on, so the first token could
+      only be `[TOOL_CALLS]` or the end. The model itself did not want that token: on
+      the failing prompt the first-token log-probabilities are `[THINK]` -0.0,
+      `[TOOL_CALLS]` -15.05. Before: tool request then the cached prompt, 3 of 3
+      leaked; 30 no-tool requests with no tool request before them, 0. Fixes: the
+      tracker is cleared in `SetPromptContext`, which the host calls for every request;
+      the session records whether the prompt offered tools and whether a `[THINK]` is
+      open (in the state, ABI v2); and control tokens that are not valid where the
+      output stands are never selectable: all but the end, `[THINK]`, `[/THINK]`,
+      `[TOOL_CALLS]` and `[ARGS]` always, `[TOOL_CALLS]` without tools in the prompt,
+      `[ARGS]` outside a call name, `[THINK]`/`[/THINK]` by nesting. After: 110
+      no-tool requests on the production server with a tool request before every fifth
+      (91 served from a cached frontier), 0 leaks, 22 of 22 tool calls; the 40-request
+      tool test as before (39 clean, 1 with a sentence before the calls). Not covered:
+      `tool_choice: none` with tools listed still leaves `[TOOL_CALLS]` selectable.
 - [ ] M9 MTP drafts; vision.
 
 ## Rules

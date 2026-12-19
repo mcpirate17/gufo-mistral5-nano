@@ -52,7 +52,7 @@ namespace g = gufo::ext;
 using cache::Rows;
 using cache::TransferResult;
 
-constexpr std::string_view kStateAbi = "mistral5-nano-hip-state-v1";
+constexpr std::string_view kStateAbi = "mistral5-nano-hip-state-v2";
 constexpr std::string_view kModelId = "mistral5-nano";
 constexpr Rows kRowsPerChunk = 256;
 // Tokens of one prefill pass: the engine's chunk.
@@ -62,11 +62,14 @@ constexpr std::size_t kPassTokens = 2048;
 constexpr std::uint32_t kDefaultContext = 65536;
 
 struct StateMeta {
-  static constexpr std::uint32_t kVersion = 1;
+  static constexpr std::uint32_t kVersion = 2;
   std::uint32_t version{kVersion};
   std::uint32_t logits_valid{0};
   std::uint64_t position{0};
-  std::uint8_t reserved[48]{};
+  // OutputTrack of the tokens up to `position`.
+  std::uint8_t tools_seen{0};
+  std::uint8_t think_open{0};
+  std::uint8_t reserved[46]{};
 };
 static_assert(sizeof(StateMeta) == 64);
 
@@ -130,6 +133,14 @@ class NanoSlot final : public cache::Slot {
     bool in_string{false};
     bool escape{false};
   } call;
+  /// What the tokens up to the session's position say about which control
+  /// tokens may come next: whether the prompt declared tools
+  /// ([AVAILABLE_TOOLS]) and whether a [THINK] block is open. Unlike `call`
+  /// this belongs to the position, so checkpoints carry it.
+  struct OutputTrack {
+    bool tools_seen{false};
+    bool think_open{false};
+  } track;
 
  private:
   friend class NanoAdapter;
@@ -303,6 +314,8 @@ class NanoAdapter final : public cache::Adapter {
         StateMeta m;
         m.position = engine_->Position(*s.session);
         m.logits_valid = s.logits.size() == vocab_ ? 1U : 0U;
+        m.tools_seen = s.track.tools_seen ? 1 : 0;
+        m.think_open = s.track.think_open ? 1 : 0;
         std::memcpy(out.data(), reinterpret_cast<const std::byte*>(&m) + offset,
                     out.size());
         break;
@@ -458,8 +471,13 @@ class NanoAdapter final : public cache::Adapter {
     }
     const std::size_t target = s.expected.front().valid_rows;
     if (s.meta.version != StateMeta::kVersion || s.meta.position != target ||
-        s.meta.logits_valid > 1)
+        s.meta.logits_valid > 1 || s.meta.tools_seen > 1 ||
+        s.meta.think_open > 1)
       return refuse();
+    // A restored frontier starts a request: nothing of the call the slot's
+    // last request generated applies to it.
+    s.call = {};
+    s.track = {s.meta.tools_seen != 0, s.meta.think_open != 0};
     engine_->Synchronize();
     engine_->SetPosition(*s.session, target);
     if (s.meta.logits_valid != 0) {
@@ -480,6 +498,8 @@ class NanoAdapter final : public cache::Adapter {
       engine_->Synchronize();
       engine_->Reset(*s.session);
       s.logits.clear();
+      s.call = {};
+      s.track = {};
       s.failed = false;
       s.restoring = false;
       s.expected.clear();
@@ -642,8 +662,21 @@ class NanoRunner final : public g::HipTextModelRunner {
     tool_args_ = tokenizer_.Find(text::kToolArgs);
     call_close_ = tokenizer_.Find(text::kToolCallClose);
     think_ = tokenizer_.Find(text::kThinkOpen);
-    if (tool_calls_ < 0 || think_ < 0)
+    think_close_ = tokenizer_.Find(text::kThinkClose);
+    inst_ = tokenizer_.Find("[INST]");
+    inst_close_ = tokenizer_.Find("[/INST]");
+    available_tools_ = tokenizer_.Find("[AVAILABLE_TOOLS]");
+    if (tool_calls_ < 0 || think_ < 0 || think_close_ < 0)
       throw std::runtime_error("the tokenizer lacks the tool or reasoning tokens");
+    // Control tokens the model's own output never holds: everything but the
+    // end of the turn, the reasoning pair and the call pair, whose turn
+    // depends on the state (see SelectNext).
+    for (std::size_t id = 0; id < tokenizer_.size(); ++id) {
+      const auto t = static_cast<std::int32_t>(id);
+      if (tokenizer_.IsControl(t) && t != tokenizer_.eos_id() && t != think_ &&
+          t != think_close_ && t != tool_calls_ && t != tool_args_)
+        never_generated_.push_back(t);
+    }
   }
 
   [[nodiscard]] g::TextRunnerDescriptor Descriptor() const override {
@@ -728,6 +761,19 @@ class NanoRunner final : public g::HipTextModelRunner {
     return out;
   }
 
+  // Called for every request, before and after any restore: the request
+  // starts outside a tool call whatever the slot's last request generated.
+  // (A request whose whole prompt is a cached frontier never reaches Prefill;
+  // without this it inherited the previous request's "after a call" state and
+  // could only select [TOOL_CALLS] or the end of the turn.)
+  void SetPromptContext(
+      g::TextRunnerState& state,
+      std::shared_ptr<const g::TextPromptContext> context) const override {
+    if (context != nullptr)
+      throw std::invalid_argument("model does not support this prompt context");
+    Require(state).slot().call = {};
+  }
+
   [[nodiscard]] std::unique_ptr<g::ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger& ledger,
                                 std::size_t) const override {
@@ -778,6 +824,8 @@ class NanoRunner final : public g::HipTextModelRunner {
       state.Invalidate();
       throw;
     }
+    for (const g::TextRunnerToken token : prompt.subspan(offset, consumed))
+      Track(slot.track, static_cast<std::int32_t>(token));
     CheckFinite(state, logits);
     slot.logits = std::move(logits);
     return {.consumed_tokens = consumed,
@@ -814,9 +862,42 @@ class NanoRunner final : public g::HipTextModelRunner {
         keep(call_close_);
       row = &masked;
     }
+    // Control tokens that cannot come next are not selectable (a token the
+    // host forces, such as the end of a reasoning budget, is its business):
+    // prompt framing never; [TOOL_CALLS] only when the prompt declared tools;
+    // [ARGS] only in a call's header; [THINK] and [/THINK] only where a block
+    // can open or close. Their logits are put back after the draw, so the row
+    // a checkpoint keeps is the model's.
+    thread_local std::vector<std::pair<std::int32_t, float>> barred;
+    barred.clear();
+    if (!sampler.ForcedToken() && row == &slot.logits && guard_control_) {
+      const auto bar = [&](std::int32_t id) {
+        if (id < 0 || static_cast<std::size_t>(id) >= slot.logits.size())
+          return;
+        float& v = slot.logits[static_cast<std::size_t>(id)];
+        barred.emplace_back(id, v);
+        v = -std::numeric_limits<float>::infinity();
+      };
+      for (const std::int32_t id : never_generated_)
+        bar(id);
+      if (!slot.track.tools_seen || slot.call.phase == 1 ||
+          slot.call.phase == 2)
+        bar(tool_calls_);
+      if (slot.call.phase != 1)
+        bar(tool_args_);
+      const bool in_call = slot.call.phase == 1 || slot.call.phase == 2;
+      if (slot.track.think_open || in_call)
+        bar(think_);
+      if (!slot.track.think_open || in_call)
+        bar(think_close_);
+    }
     const auto token = SelectToken(*row, sampler);
     const bool stop = state.stop_at_eos() &&
                       static_cast<std::int32_t>(token) == tokenizer_.eos_id();
+    auto logprobs = sampling::CollectLogprobs(slot.logits, token,
+                                              sampler.config().logprobs);
+    for (const auto& [id, v] : barred)
+      slot.logits[static_cast<std::size_t>(id)] = v;
     if (profile_.on)
       profile_.Add(RunnerProfile::kSelect, begin);
     profile_.Leave();
@@ -824,8 +905,7 @@ class NanoRunner final : public g::HipTextModelRunner {
             .token = token,
             .piece = stop ? std::string{}
                           : PieceOf(static_cast<std::int32_t>(token)),
-            .logprobs = sampling::CollectLogprobs(slot.logits, token,
-                                                  sampler.config().logprobs)};
+            .logprobs = std::move(logprobs)};
   }
   [[nodiscard]] std::optional<g::TextDecodeSelection> PreviewFirstToken(
       g::TextRunnerState& state,
@@ -851,6 +931,7 @@ class NanoRunner final : public g::HipTextModelRunner {
     if (keep_row)
       before_close = slot.logits;
     TrackCall(slot.call, static_cast<std::int32_t>(token));
+    Track(slot.track, static_cast<std::int32_t>(token));
     // The row is reused: the pass overwrites all of it.
     std::vector<float> logits = std::move(slot.logits);
     slot.logits.clear();
@@ -882,6 +963,20 @@ class NanoRunner final : public g::HipTextModelRunner {
   }
 
  private:
+  // Follows a prompt or generated token: tools are declared once, before the
+  // first user turn; a reasoning block is open from [THINK] to [/THINK], a
+  // call or the end of the turn.
+  void Track(NanoSlot::OutputTrack& track, std::int32_t token) const {
+    if (token == available_tools_) {
+      track.tools_seen = true;
+    } else if (token == think_) {
+      track.think_open = true;
+    } else if (token == think_close_ || token == tool_calls_ ||
+               token == tokenizer_.eos_id() || token == inst_ ||
+               token == inst_close_) {
+      track.think_open = false;
+    }
+  }
   // Follows a generated token through `[TOOL_CALLS] name [ARGS] {json}`.
   void TrackCall(NanoSlot::CallTrack& call, std::int32_t token) const {
     if (token == tool_calls_) {
@@ -978,6 +1073,14 @@ class NanoRunner final : public g::HipTextModelRunner {
   // in SelectNext removes.
   bool guard_calls_{std::getenv("NANO_FREE_AFTER_CALL") == nullptr};
   std::int32_t think_{-1};
+  std::int32_t think_close_{-1};
+  std::int32_t available_tools_{-1};
+  std::int32_t inst_{-1};
+  std::int32_t inst_close_{-1};
+  std::vector<std::int32_t> never_generated_;
+  // NANO_FREE_CONTROL=1 leaves every control token selectable, to show what
+  // the bar in SelectNext removes.
+  bool guard_control_{std::getenv("NANO_FREE_CONTROL") == nullptr};
 };
 
 }  // namespace
