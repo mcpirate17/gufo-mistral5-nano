@@ -1095,6 +1095,9 @@ __global__ void QuantRowsKernel(const float* x, std::int8_t* q, float* d,
     d[blk] = amax * (1.0F / 127.0F);
 }
 
+#ifndef NANO_DOWN_BK
+#define NANO_DOWN_BK 16
+#endif
 // Slot tiles (16 slots each) one expert item may carry.
 constexpr int kExpertTiles = 4;
 
@@ -1112,9 +1115,12 @@ __global__ void ExpertWmmaKernel(const std::uint8_t* nib, const std::uint8_t* ex
                                  const int* item_expert, const int* item_tiles,
                                  const int* item_slots, const std::int8_t* xq,
                                  const float* xd, float* out, int used, int rows,
-                                 int cols, int stride) {
+                                 int cols, int stride, std::int8_t* out_q,
+                                 float* out_d) {
   constexpr int kNB = kExpertTiles;
-  constexpr int kBK = 8;  // column blocks staged at a time
+  // Column blocks staged at a time. The down product has 128 of them and
+  // fewer rows to spread over, so it stages more per barrier.
+  constexpr int kBK = kUp ? 8 : NANO_DOWN_BK;
   // The item's activations, staged once per block for its eight waves.
   __shared__ I32x4 s_b[kBK][kNB * 16][2];
   __shared__ float s_dx[kBK][kNB * 16];
@@ -1156,15 +1162,19 @@ __global__ void ExpertWmmaKernel(const std::uint8_t* nib, const std::uint8_t* ex
   const int dslot = (sub & 1) != 0 ? 8 + (sub >> 1) : (sub >> 1);
   for (int kb0 = 0; kb0 < nb; kb0 += kBK) {
     if (st_live) {
-      const int kb = kb0 + 2 * st_part;
-      I32x4 v[4];
-      __builtin_memcpy(v, st_x + kb * 32, 64);
-      s_b[2 * st_part][st_slot][0] = v[0];
-      s_b[2 * st_part][st_slot][1] = v[1];
-      s_b[2 * st_part + 1][st_slot][0] = v[2];
-      s_b[2 * st_part + 1][st_slot][1] = v[3];
-      s_dx[2 * st_part][st_slot] = st_d[kb];
-      s_dx[2 * st_part + 1][st_slot] = st_d[kb + 1];
+#pragma unroll
+      for (int m = 0; m < kBK; m += 8) {
+        const int at = m + 2 * st_part;
+        const int kb = kb0 + at;
+        I32x4 v[4];
+        __builtin_memcpy(v, st_x + kb * 32, 64);
+        s_b[at][st_slot][0] = v[0];
+        s_b[at][st_slot][1] = v[1];
+        s_b[at + 1][st_slot][0] = v[2];
+        s_b[at + 1][st_slot][1] = v[3];
+        s_dx[at][st_slot] = st_d[kb];
+        s_dx[at + 1][st_slot] = st_d[kb + 1];
+      }
     }
     __syncthreads();
     for (int k = 0; k < kBK; ++k) {
@@ -1218,6 +1228,41 @@ __global__ void ExpertWmmaKernel(const std::uint8_t* nib, const std::uint8_t* ex
       __builtin_amdgcn_wave_barrier();
     }
     __syncthreads();
+  }
+  if (out_q != nullptr) {
+    // The wave's 32 rows are one activation block of the next product: the
+    // values go out as int8 with the block's scale, as QuantRowsKernel would
+    // make them from the float rows.
+#pragma unroll
+    for (int n = 0; n < kNB; ++n) {
+      if (n < nt) {
+        float v[2][8];
+        float amax = 0.0F;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+          for (int l = 0; l < 8; ++l) {
+            v[i][l] = kUp ? ReluSqr(acc[i][n][l]) : acc[i][n][l];
+            amax = fmaxf(amax, fabsf(v[i][l]));
+          }
+        }
+        amax = fmaxf(amax, __shfl_xor(amax, 16));
+        const float inv = amax > 0.0F ? 127.0F / amax : 0.0F;
+        const std::size_t slot = static_cast<std::size_t>(slots[n]);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+          for (int l = 0; l < 8; ++l) {
+            const int row = r0 + i * 16 + 2 * l + half;
+            out_q[slot * rows + row] =
+                static_cast<std::int8_t>(__builtin_rintf(v[i][l] * inv));
+          }
+        }
+        if (half == 0)
+          out_d[slot * (rows / 32) + r0 / 32] = amax * (1.0F / 127.0F);
+      }
+    }
+    return;
   }
 #pragma unroll
   for (int n = 0; n < kNB; ++n) {
@@ -1505,6 +1550,8 @@ struct Engine::Impl {
   float* kv_tmp{nullptr};
   std::int8_t* eq8{nullptr};  // expert activations, 8-bit
   float* eqd{nullptr};        // their block scales
+  std::int8_t* hq8{nullptr};  // expert hidden activations, 8-bit
+  float* hqd{nullptr};
   int* item_expert{nullptr};
   int* item_slots{nullptr};
   int* item_tiles{nullptr};
@@ -1904,8 +1951,10 @@ struct Engine::Impl {
     kv_tmp = Alloc<float>(2 * chunk * head_width);
     {
       const std::size_t per_slot = static_cast<std::size_t>(std::max(expert_hidden, latent));
-      eq8 = Alloc<std::int8_t>(chunk * used * per_slot);
-      eqd = Alloc<float>(chunk * used * per_slot / 32);
+      eq8 = Alloc<std::int8_t>(chunk * static_cast<std::size_t>(latent));
+      eqd = Alloc<float>(chunk * static_cast<std::size_t>(latent) / 32);
+      hq8 = Alloc<std::int8_t>(chunk * used * per_slot);
+      hqd = Alloc<float>(chunk * used * per_slot / 32);
     }
     item_expert = Alloc<int>(chunk * used + experts);
     item_tiles = Alloc<int>(chunk * used + experts);
@@ -2316,15 +2365,13 @@ struct Engine::Impl {
                          queue, latent_in, eq8, eqd, in_blocks);
       ExpertWmmaKernel<true><<<dim3(Blocks(hidden, 256), items), dim3(256), 0, queue>>>(
           l.up_exps.nib, l.up_exps.ex, item_expert, item_tiles, item_slots, eq8,
-          eqd, expert_h, used, hidden, latent, l.up_exps.stride);
+          eqd, expert_h, used, hidden, latent, l.up_exps.stride, hq8, hqd);
       prof.Mark(kStExpUp);
-      const std::size_t h_blocks = slots * (hidden / 32);
-      hipLaunchKernelGGL(QuantRowsKernel, dim3(Blocks(h_blocks, 8)), dim3(256), 0,
-                         queue, expert_h, eq8, eqd, h_blocks);
-      prof.Mark(kStExpQuant);
+      (void)slots;
       ExpertWmmaKernel<false><<<dim3(Blocks(latent, 256), items), dim3(256), 0, queue>>>(
-          l.down_exps.nib, l.down_exps.ex, item_expert, item_tiles, item_slots, eq8,
-          eqd, expert_part, used, latent, hidden, l.down_exps.stride);
+          l.down_exps.nib, l.down_exps.ex, item_expert, item_tiles, item_slots, hq8,
+          hqd, expert_part, used, latent, hidden, l.down_exps.stride, nullptr,
+          nullptr);
       prof.Mark(kStExpDown);
     } else {
       const auto slots = static_cast<unsigned>(n_tokens * used);
