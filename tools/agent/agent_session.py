@@ -166,7 +166,7 @@ def inventory_report(data):
     lines.append("TOTAL %s" % money(stock_value(data)))
     return "\\n".join(lines)
 ''',
-"stockroom/cli.py": '''"""Command line: python3 -m stockroom.cli STORE.json COMMAND [ARGS]"""
+"stockroom/cli.py": '''"""Command line: python3 -m stockroom.cli STORE.json COMMAND ARG..."""
 import sys
 
 from .models import Item, Movement
@@ -664,6 +664,7 @@ def run_task(a, n, root, log):
                 content.append({k: v for k, v in b.items() if not k.startswith("_")})
                 if MARKERS.search(b.get("thinking", "")):
                     rec["marker_leaks"] += 1
+                    rec.setdefault("leak_samples", []).append("thinking: " + MARKERS.search(b["thinking"]).group(0))
             elif b["type"] == "text":
                 text_all += b.get("text", "")
                 if b.get("text"):
@@ -685,6 +686,7 @@ def run_task(a, n, root, log):
                     rec["malformed_calls"] += 1
                 if MARKERS.search(json.dumps(args)):
                     rec["marker_leaks"] += 1
+                    rec.setdefault("leak_samples", []).append("arguments: " + MARKERS.search(json.dumps(args)).group(0))
                 content.append({"type": "tool_use", "id": b["id"], "name": b.get("name"), "input": args if isinstance(args, dict) else {}})
                 out, err = ("error: tool input was not valid JSON", True) if bad else run_tool(root, b.get("name"), args)
                 rec["tool_errors"] += bool(err)
@@ -706,8 +708,9 @@ def run_task(a, n, root, log):
             # prompt_tokens_total counts tokens the server read, prompt_tokens_cached_total those it reused.
             t["server_read"] = int(after["prompt_tokens_total"] - before["prompt_tokens_total"])
             t["server_cached"] = int(after["prompt_tokens_cached_total"] - before["prompt_tokens_cached_total"])
-            total = t["server_read"] + t["server_cached"]
-            if turn > 0 and total > 2000 and t["server_cached"] < 0.5 * total:
+            # A turn should reuse the whole previous prompt: what it reads is the last output and results.
+            prev = rec["turn_log"][-1]["context_tokens"] if rec["turn_log"] else 0
+            if prev > 1000 and t["server_cached"] < 0.9 * prev:
                 rec["full_reprefills"] += 1
                 t["full_reprefill"] = True
         rec["turn_log"].append(t)

@@ -267,6 +267,7 @@ std::optional<ChatTemplate> ChatTemplate::Create(const Tokenizer& tokenizer,
       return std::nullopt;
     }
   }
+  t.newline_ = tokenizer.Find("\n");
   t.img_ = tokenizer.Find("[IMG]");
   t.img_break_ = tokenizer.Find("[IMG_BREAK]");
   t.img_end_ = tokenizer.Find("[IMG_END]");
@@ -429,6 +430,10 @@ std::vector<std::int32_t> ChatTemplate::Render(
             plain(call->name);
             out.push_back(args_);
             plain(CallArgumentsJson(*call));
+            // Not after the call an open final message leaves to be continued.
+            if (options.call_close && newline_ >= 0 &&
+                (i + 1 != messages.size() || options.close_final_assistant))
+              out.push_back(newline_);
           }
           if (i + 1 != messages.size() || options.close_final_assistant) {
             out.push_back(eos_);

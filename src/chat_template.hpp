@@ -68,6 +68,12 @@ struct RenderOptions {
   const std::vector<ImageGrid>* images{nullptr};
   /// Receives, per image, the index of its first token.
   std::vector<std::size_t>* image_first{nullptr};
+  /// Write one newline after each call's arguments in assistant history. The
+  /// template writes none, but the serving runner's call grammar makes the
+  /// model end every generated call with one (chat_output.hpp), and a prompt
+  /// that replays a generated turn must read the same as that turn for the
+  /// prompt cache to continue from it, above all a turn of several calls.
+  bool call_close{false};
 };
 
 class ChatTemplate {
@@ -96,6 +102,7 @@ class ChatTemplate {
   std::int32_t think_{-1}, think_end_{-1};
   std::int32_t settings_{-1}, settings_end_{-1};
   std::int32_t img_{-1}, img_break_{-1}, img_end_{-1};  // optional
+  std::int32_t newline_{-1};  // optional, RenderOptions::call_close
 };
 
 }  // namespace gufo::models::mistral5_nano::text

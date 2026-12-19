@@ -80,7 +80,15 @@ for that shortcut (`gufo bench` and `gufo prompt` take the same shortcut, `src/s
 which shows what its guard removes; `NANO_FREE_CONTROL=1` likewise lifts the rule that
 control tokens invalid where the output stands are never selectable; `tools/chat/toolcall_test.py [URL]` sends 40 tool
 requests (single, parallel, streamed) to a running server and counts calls, malformed
-arguments and content beside a call. The device target links
+arguments and content beside a call. `tools/chat/choice_test.py [URL] [MODEL] [--n N]
+[--only GROUPS]` covers `tool_choice` (none, required, a named tool), response formats
+alone and beside tools, the same through `/v1/messages`, and answers that quote the
+control markers as text. `NANO_TEMPLATE_CALLS=1` renders assistant tool calls in history
+exactly as the template does, without the newline the runner otherwise writes after each
+(the one the call grammar makes the model generate, so that a replayed turn continues
+the cached state). `tools/agent/agent_session.py BASE_URL MODEL WORK_DIR [--metrics CMD]`
+drives a model through three coding tasks with tools run in a bubblewrap sandbox (no
+network) and reports completion, malformed calls, marker text and per-turn cache reuse. The device target links
 `gufo::qwen_family` for Gufo's quantized GEMV and WMMA GEMM, an experimental surface.
 
 `gufo serve ... llm --model MODEL.gguf --mmproj MMPROJ.gguf` adds image input
@@ -103,7 +111,9 @@ tower with float weights and no input rounding, `NANO_VISION_GELU_ERF=1` uses th
 GELU in the projector instead of llama.cpp's tanh form, `NANO_IMAGE_MAX_TOKENS=N` changes
 the cap on image rows (default 2116), `NANO_VISION_LOG=1` prints each encode.
 `tools/vision/image_test.py URL IMG_DIR [openai|anthropic]` asks a running server one
-question per image and checks the answers.
+question per image and checks the answers. `tools/vision/format_test.py URL
+[openai|anthropic] [PHOTO=word|word ...]` does the same for image formats it generates
+(JPEG, WebP, PNG with alpha or a palette, EXIF rotation, several images, a late turn).
 
 Conversations marked `expect_difference` must differ from llama.cpp; the reasons are in
 `src/chat_template.hpp`.

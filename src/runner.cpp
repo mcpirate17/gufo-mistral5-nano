@@ -873,7 +873,9 @@ class NanoRunner final : public g::HipTextModelRunner {
   }
   [[nodiscard]] std::optional<std::vector<g::TextRunnerToken>>
   RenderAndTokenize(const g::ChatRequest& request) const override {
-    const auto ids = chat_->Render(request);
+    text::RenderOptions options;
+    options.call_close = close_calls_;
+    const auto ids = chat_->Render(request, options);
     if (ids.empty())
       return std::nullopt;
     return std::vector<g::TextRunnerToken>(ids.begin(), ids.end());
@@ -940,6 +942,7 @@ class NanoRunner final : public g::HipTextModelRunner {
     }
     std::vector<std::size_t> first;
     text::RenderOptions options;
+    options.call_close = close_calls_;
     options.images = &grids;
     options.image_first = &first;
     const auto ids = chat_->Render(request, options);
@@ -1362,6 +1365,10 @@ class NanoRunner final : public g::HipTextModelRunner {
   // NANO_FREE_AFTER_CALL=1 lets text follow a call, to show what the guard
   // in SelectNext removes.
   bool guard_calls_{std::getenv("NANO_FREE_AFTER_CALL") == nullptr};
+  /// Assistant history is rendered with the newline the call grammar puts
+  /// after each generated call (RenderOptions::call_close), so a replayed
+  /// turn reads as it was generated. NANO_TEMPLATE_CALLS=1: as the template.
+  bool close_calls_{std::getenv("NANO_TEMPLATE_CALLS") == nullptr};
   std::int32_t think_{-1};
   std::int32_t think_close_{-1};
   std::int32_t available_tools_{-1};

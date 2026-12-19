@@ -639,6 +639,46 @@ void RequestCases(const text::ChatTemplate& tmpl, const text::Tokenizer& tok) {
              "partial arguments are written as they are");
   }
   {
+    // The serving runner's history: one newline after each call, as the call
+    // grammar makes the model write them; none after an open final call.
+    ChatMessage m(ChatRole::kAssistant, "");
+    for (const char* name : {"f", "g"}) {
+      ChatMessage::ToolCall call;
+      call.id = name;
+      call.name = name;
+      call.partial_arguments = "{\"a\": 1}";
+      m.tool_calls.push_back(call);
+    }
+    ext::ChatRequest r({{ChatRole::kUser, "q"}, m, {ChatRole::kUser, "next"}});
+    const std::string head = "<s>" + settings + "[INST]q[/INST]";
+    ExpectEq(show(r),
+             head + "[TOOL_CALLS]f[ARGS]{\"a\": 1}[TOOL_CALLS]g[ARGS]{\"a\": 1}</s>"
+                    "[INST]next[/INST]",
+             "calls as the template writes them");
+    ExpectEq(show(r, {.call_close = true}),
+             head + "[TOOL_CALLS]f[ARGS]{\"a\": 1}\n[TOOL_CALLS]g[ARGS]{\"a\": 1}\n</s>"
+                    "[INST]next[/INST]",
+             "calls closed as the runner generates them");
+    ext::ChatRequest open({{ChatRole::kUser, "q"}, m});
+    ExpectEq(show(open, {.call_close = true}),
+             head + "[TOOL_CALLS]f[ARGS]{\"a\": 1}[TOOL_CALLS]g[ARGS]{\"a\": 1}",
+             "an open final message keeps its calls open");
+  }
+  {
+    // tool_choice none: the tools are left out of the prompt.
+    ext::ChatRequest r({{ChatRole::kUser, "q"}});
+    ext::ChatTool tool;
+    tool.name = "f";
+    tool.description = "d";
+    r.tools.push_back(tool);
+    const std::string with = show(r);
+    r.tool_choice = ext::ChatRequest::ToolChoice::kNone;
+    Expect(with.find("[AVAILABLE_TOOLS]") != std::string::npos,
+           "tools are listed by default");
+    ExpectEq(show(r), "<s>" + settings + "[INST]q[/INST]",
+             "tool_choice none leaves the tools out");
+  }
+  {
     ext::ChatRequest r({{ChatRole::kUser, "q"}});
     r.tools.push_back({"f", "d", "not json", ""});
     bool threw = false;

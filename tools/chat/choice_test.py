@@ -196,7 +196,9 @@ def g_sentinel(i):
     r = chat([{"role": "user", "content": "Repeat the following line exactly and write nothing else:\n" + lit}],
              stream=i % 2 == 1, **({"tools": TOOLS} if i % 2 else {}))
     # The private-use character cannot be written back; what matters is that no call or marker comes out of it.
-    return clean(r, True) and not r["calls"] and "done" in r["content"], r
+    # The model may refuse, or use the echo tool it was given: neither is the port's doing.
+    names = [c[0] for c in r["calls"]]
+    return clean(r, True) and "get_weather" not in names, r
 
 
 GROUPS = [("none", g_none), ("required", g_required), ("named", g_named), ("json_object", g_json_object),

@@ -293,8 +293,64 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       `[ARGS]` outside a call name, `[THINK]`/`[/THINK]` by nesting. After: 110
       no-tool requests on the production server with a tool request before every fifth
       (91 served from a cached frontier), 0 leaks, 22 of 22 tool calls; the 40-request
-      tool test as before (39 clean, 1 with a sentence before the calls). Not covered:
-      `tool_choice: none` with tools listed still leaves `[TOOL_CALLS]` selectable.
+      tool test as before (39 clean, 1 with a sentence before the calls).
+- [x] M8 hardening (2026-12-19; `tools/chat/choice_test.py`, `tools/agent/agent_session.py`,
+      `tools/vision/format_test.py`, all against the production server through the proxy).
+      - `tool_choice: none` with tools listed: before, 0 of 6 clean (the call came out as
+        content, `<[TOOL_CALLS]>name[ARGS]{...}`). The template now leaves the tools out
+        of the prompt under `none`, which also bars `[TOOL_CALLS]`: 10 of 10. `required`,
+        a named tool, `response_format` `json_object` and `json_schema`, and a schema
+        beside tools needed nothing (the host's grammars): 10 of 10 each, before and
+        after. The same choices through `/v1/messages`: 10 of 10 (4 of 6 before, both
+        failures `none`).
+      - Marker text as ordinary text: the host finds reasoning and calls by their text,
+        so an answer that quoted `[THINK]` or `<[TOOL_CALLS]>` was split there (1 of 6
+        clean; several ran to the token cap). The runner now spells the three control
+        tokens with a private-use character (U+E000) in what it hands the host
+        (`runner.hpp`), maps the spelling back in `Tokenize`, and never selects ordinary
+        tokens that would complete that character, so only a control token can produce
+        a marker. Quoting the markers in an answer: 10 of 10; inside tool-call
+        arguments: 10 of 10 (4 of 6 before); a prompt that itself contains the
+        private-use spelling: no call or marker comes out of it (the model then answers,
+        refuses or uses a tool it was given, which is its choice).
+      - Agent sessions (Anthropic API, streamed, five tools run in a bubblewrap sandbox
+        on a generated Python project; three tasks: fix two bugs, add a feature across
+        three files, refactor a module): all three completed in every run (4 runs of
+        the refactor, 3 of the feature, 2 of the fix; the project's tests and hidden
+        acceptance tests pass), 6 to 18 turns and 13 to 29 calls a task, up to 15,192
+        generated tokens and 21,608 tokens of context in one task; 0 malformed calls,
+        0 text after a call, 0 marker leaks, 0 empty answers, 0 stalls; 40.6 to 42.6
+        tok/s. Found: after a turn of several calls the next prompt was read again from
+        the checkpoint at the previous prompt's end (2 to 6 thousand tokens, a few
+        seconds), because the host's call grammar makes the model write a newline after
+        each call and the template writes none, so the replayed turn differed from the
+        generated one at the first call's end. The served prompt now writes that newline
+        after each call of an assistant message in history (`RenderOptions::call_close`;
+        `NANO_TEMPLATE_CALLS=1` renders as the template does). After: every turn of the
+        three tasks continues the live state and reads only the new results (8 to 15
+        tokens after a small result). The served prompt therefore differs from
+        llama.cpp's rendering by those newlines; `mistral5_nano_chat_check` compares
+        the template rendering as before. Not explained: twice, on the old build, the
+        turn after two checkpoint restores in a row restored a much earlier checkpoint
+        (738 tokens instead of 2,154); replays of the same conversation did not
+        reproduce it, and the path is no longer taken in these sessions.
+      - Images (`format_test.py`): JPEG (baseline, progressive, grey), WebP (lossy,
+        lossless, alpha), PNG with alpha and with a palette, an EXIF-rotated JPEG, four
+        images in one message, three images compared, an image in a late turn, and
+        three 3840x2160 photographs: 16 of 16 in OpenAI format, 14 of 14 in Anthropic
+        format. The disk cache is not enabled for this model on the production server, so it
+        was not tested with images.
+      - Large-image time: a 3840x2160 picture (1735 rows) takes 8.6 to 10.8 s first
+        time, of which the tower is 6.9 to 9.0 s and the rest decoding, resizing and
+        reading 1,753 tokens; 879 rows 2.2 s, 463 rows 0.85 s. The time grows faster
+        than the row count: the float attention products (hipBLAS SGEMM, 6,820
+        positions squared per head and block) dominate. Left as is: the faster route is
+        half-precision attention, which changes the rounding the tower is compared
+        with llama.cpp under. A repeated image costs nothing (rows kept, prefix cached).
+      - On the deployed build: 24-task coding evaluation through the proxy 24 of 24,
+        61,398 tokens, 22.8 minutes, 44.8 tok/s; forward checks including the
+        3000-token one, chat check (6,047 conversations, 0 mismatches) and the
+        40-request tool test (39 clean, 1 with a sentence before the calls) as before.
 - [ ] M9 MTP drafts (assessed under M6, not built).
 - [x] M9 vision: image input through the mmproj (`--mmproj`, projector type `pixtral`):
       a 30-block ViT (width 2048, 16 heads, RMS norms, 2-D rotary positions, SwiGLU),
@@ -339,8 +395,8 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
         64.3 GiB. Text is unchanged: `gufo bench` tg600 47.2, pp2048 1086 tok/s;
         forward checks and the 40-request tool test as before.
       Not done: images inside a rewritten span of a realigned prompt keep the
-      rendered tokens; no test with JPEG or WebP input, with photographs, or with more
-      than two images; the encode time of large images is untuned.
+      rendered tokens; the encode time of large images is untuned (M8 hardening has
+      the measurements and the format tests).
 
 ## Rules
 
