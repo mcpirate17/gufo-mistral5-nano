@@ -920,7 +920,7 @@ const char* const kStageNames[kStCount] = {
     "gdn recurrence", "gdn gate+norm", "gdn output", "attention projections",
     "attention scores", "attention softmax", "attention mix", "dense ffn",
     "moe router", "moe latent down", "moe latent up", "moe group slots",
-    "moe experts up", "moe quantize", "moe experts down", "moe combine",
+    "moe experts up", "moe quantize", "moe experts down (float: both)", "moe combine",
     "moe shared expert", "logits", "host copies"};
 
 struct Profile {
@@ -1006,7 +1006,7 @@ struct Engine::Impl {
   float* expert_h{nullptr};
   float* expert_part{nullptr};
   // Batched path.
-  static constexpr int kBatchPad = 128;
+  static constexpr int kBatchPad = 16;
   bool batched{false};
   int bpad{0};
   void* q8buf{nullptr};
@@ -1645,6 +1645,7 @@ struct Engine::Impl {
       ExpertKernel<1, false><<<dim3(Blocks(latent, 8), slots), dim3(256)>>>(
           l.down_exps.nib, l.down_exps.ex, route_ids, slot_identity, expert_h,
           expert_part, used, latent, hidden, l.down_exps.stride);
+      prof.Mark(kStExpDown);
     }
     hipLaunchKernelGGL(ExpertCombineKernel, dim3(static_cast<unsigned>(n_tokens)),
                        dim3(kWideBlock), 0, nullptr, expert_part, route_weights,

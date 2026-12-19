@@ -267,14 +267,16 @@ int main(int argc, char** argv) {
     batched_consistency(40, "chunks of 40");
     batched_consistency(1, "token by token");
 
-    // A longer sequence, so the batched path meets every expert item size
-    // (chosen by chunk length) and more than one padded batch.
+    // A longer sequence, so the batched path meets expert items of several
+    // slot tiles and batches padded to many different lengths.
     {
       std::vector<std::uint32_t> longer(600);
       for (std::size_t i = 0; i < longer.size(); ++i)
         longer[i] = tokens[(i * 7 + i / T) % T];
       std::vector<float> first;
-      for (const std::size_t step : {std::size_t{600}, std::size_t{200}, std::size_t{7}}) {
+      for (const std::size_t step :
+           {std::size_t{600}, std::size_t{200}, std::size_t{100}, std::size_t{33},
+            std::size_t{17}, std::size_t{7}, std::size_t{1}}) {
         engine->Reset(*session);
         std::vector<float> row;
         for (std::size_t at = 0; at < longer.size(); at += step) {

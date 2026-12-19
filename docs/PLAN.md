@@ -70,31 +70,55 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       driver. Not done: the serving runner (`create` is null): its
       `Tokenize`/`RenderAndTokenize`/`Decode`, `ReasoningBudgetTags` and the cache adapter
       it must bind (M8), so `gufo serve` and `gufo chat` do not work yet.
-- [~] M5 batched prefill. Target 3000 tok/s; measured 352 tok/s at 512 tokens and 295 at
-      2048 (`gufo bench`, dense-Q4K file; llama.cpp about 540), up from 44-46. Done:
+- [~] M5 batched prefill. Target 3000 tok/s; measured 814 tok/s at 512 tokens and 1017 at
+      2048 (`gufo bench`, dense-Q4K file; llama.cpp about 540), 163 at 28 tokens and 714
+      for 512 tokens at depth 1024; before this round 352, 295, 54 and 248. Done:
       `Engine::Path::kBatched` quantizes activations to 8 bits per 32-value block and runs
       Gufo's WMMA GEMM (`gufo::qwen_family`, experimental) on the Q4_K/Q6_K/Q8_0 matrices
-      over batches padded to 128 tokens; routed experts are grouped by expert on the host
-      and multiplied in float, one lane per output row; the delta rule keeps its state in
-      registers. The batched path differs from the exact one by the activation
-      quantization: on the 46-token prompt the worst layer is 5.8e-2 from the NumPy
-      forward (relative to the layer's largest value), logits within 2.6, top-1 45/46,
-      which is llama.cpp's range. It is bit-identical under chunking (46 tokens in chunks
-      of 7, 40 and 1; 600 tokens in chunks of 600, 200 and 7, which covers the three
-      expert item sizes). Remaining time at 2048 tokens: routed experts 43% (float; an
-      8-bit WMMA route for MXFP4 is not written), attention core 34% (one block per head
-      and token, scanning all keys), delta recurrence 11%. The quantized matrices
-      together are under 10%.
-- [~] M6 decode tuning. Target above 45 tok/s; measured 38.8 tok/s (128 tokens) and 37.7
-      (600), up from 23 and level with llama.cpp's 37.2. Done: quantized matrices stay in
-      their GGUF blocks (less memory per token than the unpacked layouts, and the output
-      head went from 7.8 to 2.8 ms) and use Gufo's wave-per-row quantized GEMV; q, k and v
-      of a delta-net layer are one stacked matrix; float matrices and the MXFP4 experts
-      have wave-per-row kernels. Not done: fusing the small per-layer kernels (stream
-      reads and writes, convolution, norms: about 4 ms of 26 per token are launches of
-      tiny kernels), a faster expert kernel (6.9 ms per token), a HIP graph for the token
-      step. Decoding stays on the exact path, still within 2.5e-6 per layer of the NumPy
-      forward. `NANO_PROFILE=1` prints the per-stage split (it synchronizes after every
+      over batches padded to 16 tokens (the delta net's beta and alpha included). Routed
+      experts go through the same 8-bit route in the extension's own kernel: slots are
+      grouped by expert on the host into items of up to 64 slots, a wave decodes 32 rows of
+      MXFP4 codes to int8 once and multiplies them by every 16-slot tile of the item with
+      the integer matrix instruction, the item's activations staged in shared memory;
+      rows of expert codes 2 KiB long are stored 64 bytes apart, because 32 of them read
+      side by side fell into the same cache sets (that alone took the down product from
+      0.34 to 0.20 ms per token). Attention is three kernels (scores per key and token for
+      all heads, softmax, value mix with the weights staged per 32 keys), which read keys
+      and values once per token instead of once per head. The drivers read prompts in
+      chunks of up to 2048 tokens, so an expert's weights are decoded once for about 40
+      slots. The batched path differs from the exact one by the activation quantization:
+      on the 46-token prompt the worst layer is 5.3e-2 from the NumPy forward (relative to
+      the layer's largest value), logits within 2.7, top-1 44/46, which is llama.cpp's
+      range. It is bit-identical under chunking (46 tokens in chunks of 7, 40 and 1; 600
+      tokens in chunks of 200, 100, 33, 17, 7 and 1). Generation gate: five prompts of 346
+      to 1596 tokens, 64 tokens generated at temperature 0 after a batched prefill
+      against the same after an exact prefill (`NANO_PREFILL=exact`): 2 of 5 identical,
+      the others part at generated token 8, 16 and 29; the batched path of the previous
+      round gave 1 of 5 (7, 8, 16, 37). So a batched prefill can change a greedy
+      continuation within a few tokens; whether that costs answer quality was not
+      measured. Remaining time at 2048 tokens (1.03 ms per token with stage sync): routed
+      experts 37% (up 0.14, down 0.21, quantize 0.03 ms; reading every expert once per
+      chunk is about 0.1 ms of that), delta-net projections 14%, delta recurrence 9%,
+      attention 9%, shared expert 6%, stream steps 5%, router 5%. Not done: an indexer,
+      so the 2048-token limit stands; a recurrence that stages a token's keys in shared
+      memory; cheaper MXFP4 decode (negative zero removed at upload, upper lanes unused).
+- [~] M6 decode tuning. Target above 45 tok/s; measured 42.7 tok/s (128 tokens) and 41.5
+      (600), up from 38.8 and 37.7; llama.cpp gives 37.2. Done: quantized matrices stay in
+      their GGUF blocks and use Gufo's wave-per-row quantized GEMV; q, k, v and the output
+      gate of a delta-net layer are one stacked matrix, beta and alpha another; a stream
+      write and the reads that follow it are one kernel (the shared expert's sum is added
+      there); the router matrix, whose F32 values all have 16 zero low bits, is stored as
+      their upper halves (exact, half the bytes); the float expert kernel looks code
+      values up in shared memory instead of computing them (5.7 to 4.9 ms per token, same
+      sums in the same order). Tried and dropped: the shared expert on a second HIP stream
+      (36.9 tok/s, slower). Decoding stays on the exact path, within 2.4e-6 per layer of
+      the NumPy forward, and reads about 3.56 GB of weights per token; at the 232 GB/s the
+      output head reaches that is 15 ms, against 23.4 ms measured. Per token (with stage
+      sync, 26.0 ms): delta-net projections 5.4, routed experts 4.9, output head 2.8,
+      shared expert 2.7, stream steps 2.7 (inflated by the sync), router 1.1. Not done:
+      one kernel for a delta-net layer's convolution, norms, recurrence and gate (five
+      launches per layer), stacked q/k/v for attention layers, a HIP graph for the token
+      step. `NANO_PROFILE=1` prints the per-stage split (it synchronizes after every
       stage, which costs about 10%).
 - [~] M7 chat template, tool dialect, reasoning tags, sampling defaults; `gufo serve`.
       Chat rendering done (`src/chat_template.{hpp,cpp}`): a `ChatRequest` straight to ids

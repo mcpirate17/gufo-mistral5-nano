@@ -54,6 +54,10 @@ MODEL.gguf DUMP_DIR 40 REF_DIR` saves (about 17 minutes on CPU); DUMP_DIR is a
 runs the batched path (`Engine::Path::kBatched`, quantized activations): looser agreement
 with the NumPy forward, and bit-identical results under every chunking it tries.
 
+`NANO_PREFILL=exact gufo prompt ...` reads the prompt on the float path instead of the
+batched one, and `NANO_TOKENS_OUT=FILE` writes the generated token ids: together they show
+where a batched prefill changes a greedy continuation (docs/PLAN.md, M5).
+
 `NANO_PROFILE=1` makes the engine print time per stage for decode and prompt processing
 when it is destroyed (`gufo bench` and `gufo prompt` both do). The device target links
 `gufo::qwen_family` for Gufo's quantized GEMV and WMMA GEMM, an experimental surface.

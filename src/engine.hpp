@@ -57,8 +57,9 @@ public:
     /// float rounding. Used for decoding.
     kExact,
     /// Activations quantized to 8 bits per 32-value block and multiplied in
-    /// batches of 128 tokens (the batch is padded). A token's result does not
-    /// depend on the chunking, but differs from kExact by the quantization.
+    /// batches padded to a multiple of 16 tokens, the routed experts included.
+    /// A token's result does not depend on the chunking, but differs from
+    /// kExact by the quantization.
     kBatched,
   };
 
