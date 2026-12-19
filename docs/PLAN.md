@@ -119,8 +119,8 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
         token from the same random number (checked: a seeded 1600-token request gives
         the same text with `NANO_FULL_ROW_SAMPLING=1`); the row scan and the finite
         check are one AVX2 pass each. Host time per token fell from about 1.5 ms to 0.2.
-        Any other sampler configuration, a grammar, penalties, a forced or deferred
-        token, or requested logprobs' selection still take the whole row.
+        Any other sampler configuration, a grammar, penalties, or a forced or deferred
+        token still takes the whole row.
       - A stream step is two launches, twelve blocks each (write and reads, then the
         norm scale), instead of one block per token: one block kept the pass on a single
         compute unit and cost about 1.5 ms per token. The sums of squares now add up in
