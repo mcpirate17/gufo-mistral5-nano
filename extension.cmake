@@ -34,6 +34,7 @@ gufo_extension_target(
     gufo_ext_runtime
     gufo_ext_core
     gufo_ext_hip
+    gufo::qwen_family
 )
 if(TARGET gufo_mistral5_nano_hip)
   gufo_extension_hip_sources(gufo_mistral5_nano_hip

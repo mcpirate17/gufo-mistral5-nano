@@ -5,11 +5,14 @@
 
 #include <hip/hip_runtime.h>
 
+#include <gufo/ext/families/qwen/kernels/prefill_quant_gemm.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -20,24 +23,21 @@ namespace {
 
 // ---- Device formats ----------------------------------------------------------
 
-// Storage of a dense matrix on the device. Quantized GGML types are unpacked
-// once at load into layouts a kernel reads without bit fiddling; the decoded
-// values are exactly those of GGML's dequantization.
+// Storage of a dense matrix on the device. Quantized matrices (Q8_0, Q4_K,
+// Q6_K) stay in their GGUF blocks, which Gufo's quantized GEMV and GEMM
+// kernels read directly.
 enum MatFormat : int {
-  kF32 = 0,  // float
-  kF16 = 1,  // half
-  kI8 = 2,   // int8 values, one float scale per `sub` elements (Q8_0, Q6_K)
-  kN4 = 3,   // 4-bit values, float scale and offset per 32 elements (Q4_K)
+  kF32 = 0,     // float
+  kF16 = 1,     // half
+  kNative = 2,  // GGUF blocks of type `gtype`
 };
 
 struct DevMat {
   int fmt{kF32};
   int rows{0};
   int cols{0};
-  int sub{32};
+  int gtype{0};
   void* q{nullptr};
-  float* scale{nullptr};
-  float* offset{nullptr};
 };
 
 // Routed experts, MXFP4: per 32 values one exponent byte and 16 bytes of
@@ -50,7 +50,6 @@ struct DevExperts {
   int count{0};
 };
 
-constexpr int kGemmBlock = 64;
 constexpr int kWideBlock = 256;
 
 // ---- Device helpers ----------------------------------------------------------
@@ -58,12 +57,6 @@ constexpr int kWideBlock = 256;
 __device__ inline float BitsToFloat(std::uint32_t bits) {
   float value;
   __builtin_memcpy(&value, &bits, sizeof(value));
-  return value;
-}
-
-__device__ inline std::uint64_t Load64(const std::uint8_t* p) {
-  std::uint64_t value;
-  __builtin_memcpy(&value, p, sizeof(value));
   return value;
 }
 
@@ -77,28 +70,21 @@ __device__ inline float ReluSqr(float x) {
 
 // MXFP4 code to twice its E2M1 value: 0,1,2,3,4,6,8,12 and their negatives.
 __device__ inline float Fp4Value(std::uint32_t code) {
-  const float mag = static_cast<float>(
-      (0x0C08060403020100ULL >> (8U * (code & 7U))) & 0xFFU);
-  return (code & 8U) != 0U ? -mag : mag;
+  const std::uint32_t m = code & 7U;
+  const std::uint32_t mag = m < 4U ? m : (2U + (m & 1U)) << ((m >> 1U) - 1U);
+  const float value = static_cast<float>(mag);
+  return (code & 8U) != 0U ? -value : value;
+}
+
+__device__ inline std::uint32_t Load32(const std::uint8_t* p) {
+  std::uint32_t value;
+  __builtin_memcpy(&value, p, sizeof(value));
+  return value;
 }
 
 // Half of the E8M0 scale, matching GGML_E8M0_TO_FP32_HALF.
 __device__ inline float E8m0Half(std::uint32_t e) {
   return BitsToFloat(e < 2U ? (0x00200000U << e) : ((e - 1U) << 23U));
-}
-
-// Dot product of one 32-value MXFP4 block with x, before the block scale.
-__device__ inline float Fp4BlockDot(const std::uint8_t* codes, const float* x) {
-  const std::uint64_t lo = Load64(codes);
-  const std::uint64_t hi = Load64(codes + 8);
-  float sum = 0.0F;
-  for (int j = 0; j < 8; ++j) {
-    const auto a = static_cast<std::uint32_t>(lo >> (8 * j)) & 0xFFU;
-    const auto b = static_cast<std::uint32_t>(hi >> (8 * j)) & 0xFFU;
-    sum += Fp4Value(a & 15U) * x[j] + Fp4Value(a >> 4U) * x[16 + j];
-    sum += Fp4Value(b & 15U) * x[8 + j] + Fp4Value(b >> 4U) * x[24 + j];
-  }
-  return sum;
 }
 
 // Sums acc[0..n) into acc[0]; n is the (power of two) block size and every
@@ -113,67 +99,57 @@ __device__ inline float Fp4BlockDot(const std::uint8_t* codes, const float* x) {
 
 // ---- Kernels -----------------------------------------------------------------
 
-// y[t][row] = W[row] . x[t]; one block per (row, t).
-template <int FMT>
-__global__ void GemmKernel(const void* q, const float* scale,
-                           const float* offset, int sub, int cols,
-                           const float* x, int xstride, float* y, int ystride) {
-  __shared__ float acc[kGemmBlock];
-  const int tid = static_cast<int>(threadIdx.x);
-  const std::size_t row = blockIdx.x;
-  const std::size_t t = blockIdx.y;
-  const float* xr = x + t * static_cast<std::size_t>(xstride);
-  float sum = 0.0F;
-  for (int c = tid * 32; c < cols; c += kGemmBlock * 32) {
-    const int end = c + 32 < cols ? c + 32 : cols;
+// y[t][row] = W[row] . x[t] for float matrices; one wave per row and group of
+// NT tokens, lane l taking columns l, l + 32, ... Each (row, t) sum runs in the
+// same order whatever the grouping.
+template <int FMT, int NT>
+__global__ void GemmKernel(const void* q, int rows, int cols, const float* x,
+                           int xstride, float* y, int ystride, int n_tokens) {
+  const int lane = static_cast<int>(threadIdx.x & 31U);
+  const std::size_t row = blockIdx.x * (blockDim.x >> 5U) + (threadIdx.x >> 5U);
+  if (row >= static_cast<std::size_t>(rows))
+    return;
+  int ts[NT];
+  const float* xs[NT];
+  float acc[NT];
+  for (int n = 0; n < NT; ++n) {
+    const int t = static_cast<int>(blockIdx.y) * NT + n;
+    ts[n] = t < n_tokens ? t : n_tokens - 1;
+    xs[n] = x + static_cast<std::size_t>(ts[n]) * xstride;
+    acc[n] = 0.0F;
+  }
+  // Eight consecutive columns per lane and step (cols is a multiple of 8).
+  for (int c = lane * 8; c < cols; c += 256) {
+    float w[8];
     if (FMT == kF32) {
-      const float* w = static_cast<const float*>(q) + row * cols;
-      for (int i = c; i < end; ++i)
-        sum += w[i] * xr[i];
-    } else if (FMT == kF16) {
-      const _Float16* w = static_cast<const _Float16*>(q) + row * cols;
-      for (int i = c; i < end; ++i)
-        sum += static_cast<float>(w[i]) * xr[i];
-    } else if (FMT == kI8) {
-      const std::int8_t* w = static_cast<const std::int8_t*>(q) + row * cols;
-      const float* s = scale + row * static_cast<std::size_t>(cols / sub);
-      for (int b = c; b < end; b += sub) {
-        float part = 0.0F;
-        for (int i = b; i < b + sub; ++i)
-          part += static_cast<float>(w[i]) * xr[i];
-        sum += part * s[b / sub];
-      }
+      const float* p = static_cast<const float*>(q) + row * cols + c;
+      for (int i = 0; i < 8; ++i)
+        w[i] = p[i];
     } else {
-      const std::uint8_t* w =
-          static_cast<const std::uint8_t*>(q) + row * (cols / 2) + c / 2;
-      const std::size_t block = row * static_cast<std::size_t>(cols / 32) + c / 32;
-      const std::uint64_t lo = Load64(w);
-      const std::uint64_t hi = Load64(w + 8);
-      float dot = 0.0F;
-      float total = 0.0F;
-      for (int j = 0; j < 8; ++j) {
-        const auto a = static_cast<std::uint32_t>(lo >> (8 * j)) & 0xFFU;
-        const auto b = static_cast<std::uint32_t>(hi >> (8 * j)) & 0xFFU;
-        const float x0 = xr[c + 2 * j];
-        const float x1 = xr[c + 2 * j + 1];
-        const float x2 = xr[c + 16 + 2 * j];
-        const float x3 = xr[c + 16 + 2 * j + 1];
-        dot += static_cast<float>(a & 15U) * x0 + static_cast<float>(a >> 4U) * x1 +
-               static_cast<float>(b & 15U) * x2 + static_cast<float>(b >> 4U) * x3;
-        total += x0 + x1 + x2 + x3;
-      }
-      sum += scale[block] * dot - offset[block] * total;
+      const _Float16* p = static_cast<const _Float16*>(q) + row * cols + c;
+      for (int i = 0; i < 8; ++i)
+        w[i] = static_cast<float>(p[i]);
+    }
+    for (int n = 0; n < NT; ++n) {
+      const float* xp = xs[n] + c;
+      float a = acc[n];
+      for (int i = 0; i < 8; ++i)
+        a = __builtin_fmaf(w[i], xp[i], a);
+      acc[n] = a;
     }
   }
-  acc[tid] = sum;
-  NANO_REDUCE_SUM(acc, kGemmBlock)
-  if (tid == 0)
-    y[t * static_cast<std::size_t>(ystride) + row] = acc[0];
+  for (int n = 0; n < NT; ++n) {
+    float sum = acc[n];
+    for (int off = 16; off > 0; off >>= 1)
+      sum += __shfl_xor(sum, off);
+    if (lane == 0)
+      y[static_cast<std::size_t>(ts[n]) * ystride + row] = sum;
+  }
 }
 
-// streams[t][s] = embedding row of token t, for every stream.
+// streams[t][s] = embedding row of token t, for every stream. kNative is Q8_0.
 template <int FMT>
-__global__ void EmbedKernel(const void* q, const float* scale, int sub, int cols,
+__global__ void EmbedKernel(const void* q, int cols,
                             const std::uint32_t* tokens, float* streams,
                             int n_stream, int n_tokens) {
   const std::size_t index =
@@ -189,8 +165,12 @@ __global__ void EmbedKernel(const void* q, const float* scale, int sub, int cols
   } else if (FMT == kF16) {
     value = static_cast<float>(static_cast<const _Float16*>(q)[row * cols + e]);
   } else {
-    value = static_cast<float>(static_cast<const std::int8_t*>(q)[row * cols + e]) *
-            scale[row * static_cast<std::size_t>(cols / sub) + e / sub];
+    const std::uint8_t* block = static_cast<const std::uint8_t*>(q) +
+                                (row * (cols / 32) + e / 32) * 34;
+    _Float16 d;
+    __builtin_memcpy(&d, block, sizeof(d));
+    value = static_cast<float>(static_cast<std::int8_t>(block[2 + e % 32])) *
+            static_cast<float>(d);
   }
   for (int s = 0; s < n_stream; ++s)
     streams[(t * n_stream + s) * cols + e] = value;
@@ -238,21 +218,6 @@ __global__ void StreamWriteKernel(float* streams, const float* mix,
       value += mix[r * n_stream + s] * old[s];
     streams[(t * n_stream + r) * width + e] = value;
   }
-}
-
-// x[row] = rms_norm(x[row]) * w; one block per row.
-__global__ void RmsNormKernel(float* x, const float* w, float eps, int width) {
-  __shared__ float acc[kWideBlock];
-  const int tid = static_cast<int>(threadIdx.x);
-  float* row = x + blockIdx.x * static_cast<std::size_t>(width);
-  float squares = 0.0F;
-  for (int e = tid; e < width; e += kWideBlock)
-    squares += row[e] * row[e];
-  acc[tid] = squares;
-  NANO_REDUCE_SUM(acc, kWideBlock)
-  const float scale = 1.0F / sqrtf(acc[0] / static_cast<float>(width) + eps);
-  for (int e = tid; e < width; e += kWideBlock)
-    row[e] *= scale * w[e];
 }
 
 __global__ void ReluSqrKernel(float* x, std::size_t n) {
@@ -321,46 +286,59 @@ __global__ void L2NormKernel(float* x, int stride, int vectors, int width,
   p[tid] = value / sqrtf(acc[0] + eps);
 }
 
-// Gated delta rule over the chunk; one thread per (group, value row), since
-// rows of the state evolve independently. `mixed` holds, per token, the
-// normalized queries [h][d], the normalized keys [r][h][d] and the values
-// [r][h][v].
+// Gated delta rule over the chunk. Rows of the state evolve independently;
+// four adjacent lanes share one row, each keeping a quarter of it in
+// registers. `mixed` holds, per token, the normalized queries [h][d], the
+// normalized keys [r][h][d] and the values [r][h][v].
 __global__ void DeltaStepKernel(const float* mixed, const float* beta_raw,
                                 const float* alpha_raw, const float* dt_bias,
                                 const float* a, float* state, float* out,
-                                int n_tokens, int channels, int h, int d, int v,
-                                int r) {
+                                int n_tokens, int channels, int h, int v, int r) {
+  constexpr int kD = 128;
+  constexpr int kSeg = 32;
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (index >= h * v)
+  const int row = index >> 2;
+  const int seg = index & 3;
+  if (row >= h * v)
     return;
-  const int head = index / v;
-  const int j = index % v;
-  float* s = state + static_cast<std::size_t>(index) * d;
-  const float inv = 1.0F / sqrtf(static_cast<float>(d));
+  const int head = row / v;
+  const int j = row % v;
+  float* sp = state + static_cast<std::size_t>(row) * kD + seg * kSeg;
+  float s[kSeg];
+  for (int i = 0; i < kSeg; ++i)
+    s[i] = sp[i];
+  const float inv = 1.0F / sqrtf(static_cast<float>(kD));
   for (int t = 0; t < n_tokens; ++t) {
     const float* m = mixed + static_cast<std::size_t>(t) * channels;
     const float x = alpha_raw[t * h + head] + dt_bias[head];
     const float softplus = x > 20.0F ? x : logf(1.0F + expf(x));
     const float decay = expf(softplus * a[head]);
-    for (int i = 0; i < d; ++i)
+    for (int i = 0; i < kSeg; ++i)
       s[i] *= decay;
     for (int u = 0; u < r; ++u) {
-      const float* key = m + h * d + (u * h + head) * d;
+      const float* key = m + h * kD + (u * h + head) * kD + seg * kSeg;
       float predicted = 0.0F;
-      for (int i = 0; i < d; ++i)
-        predicted += s[i] * key[i];
-      const float value = m[h * d * (1 + r) + (u * h + head) * v + j];
+      for (int i = 0; i < kSeg; ++i)
+        predicted = __builtin_fmaf(s[i], key[i], predicted);
+      predicted += __shfl_xor(predicted, 1);
+      predicted += __shfl_xor(predicted, 2);
+      const float value = m[h * kD * (1 + r) + (u * h + head) * v + j];
       const float delta =
           (value - predicted) * Sigmoid(beta_raw[t * r * h + u * h + head]);
-      for (int i = 0; i < d; ++i)
-        s[i] += delta * key[i];
+      for (int i = 0; i < kSeg; ++i)
+        s[i] = __builtin_fmaf(delta, key[i], s[i]);
     }
-    const float* query = m + head * d;
+    const float* query = m + head * kD + seg * kSeg;
     float read = 0.0F;
-    for (int i = 0; i < d; ++i)
-      read += s[i] * query[i];
-    out[static_cast<std::size_t>(t) * h * v + index] = read * inv;
+    for (int i = 0; i < kSeg; ++i)
+      read = __builtin_fmaf(s[i], query[i], read);
+    read += __shfl_xor(read, 1);
+    read += __shfl_xor(read, 2);
+    if (seg == 0)
+      out[static_cast<std::size_t>(t) * h * v + row] = read * inv;
   }
+  for (int i = 0; i < kSeg; ++i)
+    sp[i] = s[i];
 }
 
 // out = rms_norm_per_group(out * silu(gate)) * norm; one block per
@@ -461,55 +439,98 @@ __global__ void RouteKernel(const float* logits, const float* bias, int* ids,
   }
 }
 
-// hidden[t][k][row] = relu_sqr(up[expert(t, k)][row] . x[t]); one block per
-// (row, t * used + k).
-__global__ void ExpertUpKernel(const std::uint8_t* nib, const std::uint8_t* ex,
-                               const int* ids, const float* x, float* hidden,
-                               int used, int rows, int cols) {
-  __shared__ float acc[32];
-  const int tid = static_cast<int>(threadIdx.x);
-  const std::size_t row = blockIdx.x;
-  const std::size_t slot = blockIdx.y;
-  const std::size_t t = slot / used;
-  const std::size_t base = static_cast<std::size_t>(ids[slot]) * rows + row;
+// Routed expert products, one wave per output row: lane l takes the 32-value
+// blocks l, l + 32, ... of the row and the wave sums the lanes. An item is one
+// expert applied to NT slots (slot = token * used + k); short items repeat a
+// slot. Every (slot, row) sum runs in the same order whatever the grouping, so
+// the result does not depend on how slots are grouped into items.
+//   kUp:  hidden[slot][row] = relu_sqr(up[expert][row] . x[token(slot)])
+//   else: out[slot][row]    = down[expert][row] . x[slot]
+template <int NT, bool kUp>
+__global__ void ExpertKernel(const std::uint8_t* nib, const std::uint8_t* ex,
+                             const int* item_expert, const int* item_slots,
+                             const float* x, float* out, int used, int rows,
+                             int cols) {
+  // The up product has few blocks per row, so there a wave takes four rows
+  // (eight lanes each); the down product gives a row the whole wave.
+  constexpr int kLanes = kUp ? 8 : 32;
+  const int lane = static_cast<int>(threadIdx.x) % kLanes;
+  const int row = static_cast<int>(blockIdx.x * (blockDim.x / kLanes) +
+                                   threadIdx.x / kLanes);
+  if (row >= rows)
+    return;
+  const std::size_t item = blockIdx.y;
+  const std::size_t base = static_cast<std::size_t>(item_expert[item]) * rows + row;
   const std::uint8_t* codes = nib + base * (cols / 2);
   const std::uint8_t* exps = ex + base * (cols / 32);
-  const float* xr = x + t * cols;
-  float sum = 0.0F;
-  for (int b = tid; b < cols / 32; b += 32)
-    sum += Fp4BlockDot(codes + b * 16, xr + b * 32) * E8m0Half(exps[b]);
-  acc[tid] = sum;
-  NANO_REDUCE_SUM(acc, 32)
-  if (tid == 0)
-    hidden[slot * rows + row] = ReluSqr(acc[0]);
+  const float* xs[NT];
+  int slots[NT];
+  float acc[NT];
+  for (int n = 0; n < NT; ++n) {
+    slots[n] = item_slots[item * NT + n];
+    xs[n] = x + static_cast<std::size_t>(kUp ? slots[n] / used : slots[n]) * cols;
+    acc[n] = 0.0F;
+  }
+  for (int b = lane; b < cols / 32; b += kLanes) {
+    const std::uint32_t words[4] = {
+        Load32(codes + b * 16), Load32(codes + b * 16 + 4),
+        Load32(codes + b * 16 + 8), Load32(codes + b * 16 + 12)};
+    const float scale = E8m0Half(exps[b]);
+    float part[NT];
+    for (int n = 0; n < NT; ++n)
+      part[n] = 0.0F;
+    for (int j = 0; j < 8; ++j) {
+      const std::uint32_t a = (words[j >> 2] >> (8 * (j & 3))) & 0xFFU;
+      const std::uint32_t c = (words[2 + (j >> 2)] >> (8 * (j & 3))) & 0xFFU;
+      const float w0 = Fp4Value(a & 15U);
+      const float w1 = Fp4Value(a >> 4U);
+      const float w2 = Fp4Value(c & 15U);
+      const float w3 = Fp4Value(c >> 4U);
+      for (int n = 0; n < NT; ++n) {
+        const float* xb = xs[n] + b * 32 + j;
+        float p = part[n];
+        p = __builtin_fmaf(w0, xb[0], p);
+        p = __builtin_fmaf(w1, xb[16], p);
+        p = __builtin_fmaf(w2, xb[8], p);
+        p = __builtin_fmaf(w3, xb[24], p);
+        part[n] = p;
+      }
+    }
+    for (int n = 0; n < NT; ++n)
+      acc[n] = __builtin_fmaf(part[n], scale, acc[n]);
+  }
+  for (int n = 0; n < NT; ++n) {
+    float sum = acc[n];
+    for (int off = kLanes >> 1; off > 0; off >>= 1)
+      sum += __shfl_xor(sum, off);
+    if (lane == 0) {
+      out[static_cast<std::size_t>(slots[n]) * rows + row] =
+          kUp ? ReluSqr(sum) : sum;
+    }
+  }
 }
 
-// out[t][row] = sum_k weight(t, k) * down[expert(t, k)][row] . hidden[t][k];
-// one block per (row, t).
-__global__ void ExpertDownKernel(const std::uint8_t* nib, const std::uint8_t* ex,
-                                 const int* ids, const float* weights,
-                                 const float* hidden, float* out, int used,
-                                 int rows, int cols) {
-  __shared__ float acc[128];
+// out[t] = rms_norm(sum_k weight(t, k) * partial[t][k]) * norm; one block per
+// token.
+__global__ void ExpertCombineKernel(const float* partial, const float* weights,
+                                    const float* norm, float eps, float* out,
+                                    int used, int rows) {
+  __shared__ float acc[kWideBlock];
   const int tid = static_cast<int>(threadIdx.x);
-  const std::size_t row = blockIdx.x;
-  const std::size_t t = blockIdx.y;
-  float sum = 0.0F;
-  for (int k = 0; k < used; ++k) {
-    const std::size_t slot = t * used + k;
-    const std::size_t base = static_cast<std::size_t>(ids[slot]) * rows + row;
-    const std::uint8_t* codes = nib + base * (cols / 2);
-    const std::uint8_t* exps = ex + base * (cols / 32);
-    const float* h = hidden + slot * cols;
-    float part = 0.0F;
-    for (int b = tid; b < cols / 32; b += 128)
-      part += Fp4BlockDot(codes + b * 16, h + b * 32) * E8m0Half(exps[b]);
-    sum += weights[slot] * part;
+  const std::size_t t = blockIdx.x;
+  float squares = 0.0F;
+  for (int row = tid; row < rows; row += kWideBlock) {
+    float value = 0.0F;
+    for (int k = 0; k < used; ++k)
+      value += weights[t * used + k] * partial[(t * used + k) * rows + row];
+    out[t * rows + row] = value;
+    squares += value * value;
   }
-  acc[tid] = sum;
-  NANO_REDUCE_SUM(acc, 128)
-  if (tid == 0)
-    out[t * rows + row] = acc[0];
+  acc[tid] = squares;
+  NANO_REDUCE_SUM(acc, kWideBlock)
+  const float scale = 1.0F / sqrtf(acc[0] / static_cast<float>(rows) + eps);
+  for (int row = tid; row < rows; row += kWideBlock)
+    out[t * rows + row] *= scale * norm[row];
 }
 
 // ---- Host helpers ------------------------------------------------------------
@@ -591,6 +612,7 @@ struct LayerWeights {
   float* pre_exp_norm{nullptr};
   // Mixer.
   DevMat wq, wk, wv, wo, wg;
+  DevMat qkv;  // delta net: q, k and v stacked
   DevMat alpha, beta;
   float* conv{nullptr};
   float* ssm_a{nullptr};
@@ -620,7 +642,58 @@ struct Engine::Session::State {
 Engine::Session::Session(std::unique_ptr<State> s) : state(std::move(s)) {}
 Engine::Session::~Session() = default;
 
+// Stage timing, enabled by NANO_PROFILE=1: each mark synchronizes the device
+// and charges the time since the previous mark to one stage.
+enum Stage : int {
+  kStStream, kStGdnProj, kStGdnCore, kStGdnOut, kStAttnProj, kStAttnCore,
+  kStDense, kStRoute, kStLatentDown, kStLatentUp, kStExperts, kStShared, kStLogits, kStHost, kStCount
+};
+const char* const kStageNames[kStCount] = {
+    "stream read/write", "gdn projections", "gdn recurrence", "gdn output",
+    "attention projections", "attention core", "dense ffn", "moe router",
+    "moe latent down", "moe latent up",
+    "moe experts", "moe shared expert", "logits", "host copies"};
+
+struct Profile {
+  bool on{std::getenv("NANO_PROFILE") != nullptr};
+  double seconds[2][kStCount]{};
+  std::size_t tokens[2]{};
+  std::chrono::steady_clock::time_point last;
+  int mode{0};
+  void Begin(int n_tokens) {
+    if (!on) return;
+    mode = n_tokens > 1 ? 1 : 0;
+    tokens[mode] += static_cast<std::size_t>(n_tokens);
+    (void)hipDeviceSynchronize();
+    last = std::chrono::steady_clock::now();
+  }
+  void Mark(Stage stage) {
+    if (!on) return;
+    (void)hipDeviceSynchronize();
+    const auto now = std::chrono::steady_clock::now();
+    seconds[mode][stage] += std::chrono::duration<double>(now - last).count();
+    last = now;
+  }
+  void Print() const {
+    if (!on) return;
+    for (int m = 0; m < 2; ++m) {
+      if (tokens[m] == 0) continue;
+      double total = 0.0;
+      for (double s : seconds[m]) total += s;
+      std::fprintf(stderr, "[nano profile] %s: %zu tokens, %.3f ms/token (%.1f tok/s with sync)\n",
+                   m == 0 ? "decode" : "prefill", tokens[m],
+                   1e3 * total / static_cast<double>(tokens[m]),
+                   static_cast<double>(tokens[m]) / total);
+      for (int i = 0; i < kStCount; ++i)
+        std::fprintf(stderr, "[nano profile]   %-22s %8.3f ms/token %5.1f%%\n",
+                     kStageNames[i], 1e3 * seconds[m][i] / static_cast<double>(tokens[m]),
+                     100.0 * seconds[m][i] / total);
+    }
+  }
+};
+
 struct Engine::Impl {
+  mutable Profile prof;
   NanoConfig config;
   EngineOptions options;
   std::vector<void*> owned;
@@ -663,10 +736,13 @@ struct Engine::Impl {
   float* latent_in{nullptr};
   float* latent_out{nullptr};
   float* expert_h{nullptr};
+  float* expert_part{nullptr};
+  int* slot_identity{nullptr};
   float* logits{nullptr};
   std::size_t logits_rows{0};
 
   ~Impl() {
+    prof.Print();
     for (void* p : owned)
       (void)hipFree(p);
   }
@@ -748,108 +824,16 @@ struct Engine::Impl {
         m.q = Upload(host);
         break;
       }
-      case kTypeQ8_0: {
-        if (m.cols % 32 != 0)
-          throw std::runtime_error("tensor " + name + ": Q8_0 row not block aligned");
-        m.fmt = kI8;
-        m.sub = 32;
-        const std::size_t blocks = n / 32;
-        std::vector<std::int8_t> q(n);
-        std::vector<float> scale(blocks);
-        ParallelFor((blocks + 4095) / 4096, [&](std::size_t chunk) {
-          const std::size_t end = std::min(blocks, (chunk + 1) * 4096);
-          for (std::size_t b = chunk * 4096; b < end; ++b) {
-            const std::uint8_t* block = raw + b * 34;
-            scale[b] = HalfToFloat(Load16(block));
-            std::memcpy(q.data() + b * 32, block + 2, 32);
-          }
-        });
-        m.q = Upload(q);
-        m.scale = Upload(scale);
-        break;
-      }
+      case kTypeQ8_0:
+      case kTypeQ4_K:
       case kTypeQ6_K: {
-        if (m.cols % 256 != 0)
-          throw std::runtime_error("tensor " + name + ": Q6_K row not block aligned");
-        m.fmt = kI8;
-        m.sub = 16;
-        const std::size_t blocks = n / 256;
-        std::vector<std::int8_t> q(n);
-        std::vector<float> scale(n / 16);
-        ParallelFor((blocks + 1023) / 1024, [&](std::size_t chunk) {
-          const std::size_t end = std::min(blocks, (chunk + 1) * 1024);
-          for (std::size_t b = chunk * 1024; b < end; ++b) {
-            const std::uint8_t* block = raw + b * 210;
-            const std::uint8_t* ql = block;
-            const std::uint8_t* qh = block + 128;
-            const auto* sc = reinterpret_cast<const std::int8_t*>(block + 192);
-            const float d = HalfToFloat(Load16(block + 208));
-            std::int8_t* y = q.data() + b * 256;
-            for (int i = 0; i < 16; ++i)
-              scale[b * 16 + i] = d * static_cast<float>(sc[i]);
-            for (int half = 0; half < 2; ++half) {
-              for (int l = 0; l < 32; ++l) {
-                y[l] = static_cast<std::int8_t>(
-                    ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32);
-                y[l + 32] = static_cast<std::int8_t>(
-                    ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32);
-                y[l + 64] = static_cast<std::int8_t>(
-                    ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32);
-                y[l + 96] = static_cast<std::int8_t>(
-                    ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32);
-              }
-              y += 128;
-              ql += 64;
-              qh += 32;
-            }
-          }
-        });
-        m.q = Upload(q);
-        m.scale = Upload(scale);
-        break;
-      }
-      case kTypeQ4_K: {
-        if (m.cols % 256 != 0)
-          throw std::runtime_error("tensor " + name + ": Q4_K row not block aligned");
-        m.fmt = kN4;
-        const std::size_t blocks = n / 256;
-        std::vector<std::uint8_t> q(n / 2);
-        std::vector<float> scale(n / 32);
-        std::vector<float> offset(n / 32);
-        ParallelFor((blocks + 1023) / 1024, [&](std::size_t chunk) {
-          const std::size_t end = std::min(blocks, (chunk + 1) * 1024);
-          for (std::size_t b = chunk * 1024; b < end; ++b) {
-            const std::uint8_t* block = raw + b * 144;
-            const float d = HalfToFloat(Load16(block));
-            const float dmin = HalfToFloat(Load16(block + 2));
-            const std::uint8_t* s = block + 4;
-            const std::uint8_t* qs = block + 16;
-            for (int j = 0; j < 8; ++j) {
-              std::uint8_t sc;
-              std::uint8_t mn;
-              if (j < 4) {
-                sc = s[j] & 63;
-                mn = s[j + 4] & 63;
-              } else {
-                sc = static_cast<std::uint8_t>((s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4));
-                mn = static_cast<std::uint8_t>((s[j + 4] >> 4) | ((s[j] >> 6) << 4));
-              }
-              scale[b * 8 + j] = d * static_cast<float>(sc);
-              offset[b * 8 + j] = dmin * static_cast<float>(mn);
-              const std::uint8_t* src = qs + (j / 2) * 32;
-              std::uint8_t* dst = q.data() + (b * 256 + j * 32) / 2;
-              for (int l = 0; l < 16; ++l) {
-                const std::uint8_t lo = (j & 1) ? (src[2 * l] >> 4) : (src[2 * l] & 0xF);
-                const std::uint8_t hi =
-                    (j & 1) ? (src[2 * l + 1] >> 4) : (src[2 * l + 1] & 0xF);
-                dst[l] = static_cast<std::uint8_t>(lo | (hi << 4));
-              }
-            }
-          }
-        });
-        m.q = Upload(q);
-        m.scale = Upload(scale);
-        m.offset = Upload(offset);
+        if (m.cols % (t.type == kTypeQ8_0 ? 32 : 256) != 0)
+          throw std::runtime_error("tensor " + name + ": row not block aligned");
+        m.fmt = kNative;
+        m.gtype = t.type;
+        auto* p = Alloc<std::uint8_t>(t.size_bytes, true);
+        NANO_HIP(hipMemcpy(p, raw, t.size_bytes, hipMemcpyHostToDevice));
+        m.q = p;
         break;
       }
       default:
@@ -857,6 +841,38 @@ struct Engine::Impl {
                                  std::string(GgmlTypeName(t.type)) +
                                  " is not supported by the engine");
     }
+    return m;
+  }
+
+  // Several quantized matrices over the same input, stacked row-wise into one.
+  DevMat UploadStacked(const ModelLayout& layout,
+                       const std::vector<std::string>& names) {
+    DevMat m;
+    std::size_t bytes = 0;
+    for (const std::string& name : names) {
+      const TensorEntry& t = Need(layout, name);
+      const bool quant =
+          t.type == kTypeQ8_0 || t.type == kTypeQ4_K || t.type == kTypeQ6_K;
+      const int cols = static_cast<int>(t.shape[0]);
+      if (!quant || t.shape.size() != 2 || (m.rows != 0 && (t.type != m.gtype || cols != m.cols)) ||
+          cols % (t.type == kTypeQ8_0 ? 32 : 256) != 0) {
+        throw std::runtime_error("tensor " + name +
+                                 ": cannot be stacked with its siblings");
+      }
+      m.fmt = kNative;
+      m.gtype = t.type;
+      m.cols = cols;
+      m.rows += static_cast<int>(t.shape[1]);
+      bytes += t.size_bytes;
+    }
+    auto* p = Alloc<std::uint8_t>(bytes, true);
+    std::size_t at = 0;
+    for (const std::string& name : names) {
+      const TensorEntry& t = Need(layout, name);
+      NANO_HIP(hipMemcpy(p + at, t.data, t.size_bytes, hipMemcpyHostToDevice));
+      at += t.size_bytes;
+    }
+    m.q = p;
     return m;
   }
 
@@ -917,8 +933,8 @@ struct Engine::Impl {
 
     const auto begin = std::chrono::steady_clock::now();
     embedding = UploadMat(layout, "token_embd.weight");
-    if (embedding.fmt == kN4)
-      throw std::runtime_error("token_embd.weight: 4-bit storage is not supported");
+    if (embedding.fmt == kNative && embedding.gtype != kTypeQ8_0)
+      throw std::runtime_error("token_embd.weight: only float and Q8_0 are supported");
     output = UploadMat(layout, "output.weight");
     head_read = UploadFloats(layout, "hc_head_read.weight");
     output_norm = UploadFloats(layout, "output_norm.weight");
@@ -932,11 +948,17 @@ struct Engine::Impl {
       l.attn_write = UploadFloats(layout, p + "hc_attn_write.weight");
       l.attn_mix = UploadFloats(layout, p + "hc_attn_mix.weight");
       l.attn_norm = UploadFloats(layout, p + "attn_norm.weight");
-      l.wq = UploadMat(layout, p + "attn_q.weight");
-      l.wk = UploadMat(layout, p + "attn_k.weight");
-      l.wv = UploadMat(layout, p + "attn_v.weight");
       l.wo = UploadMat(layout, p + "attn_output.weight");
-      if (spec.mixer == MixerKind::kDeltaNet) {
+      if (spec.mixer != MixerKind::kDeltaNet) {
+        l.wq = UploadMat(layout, p + "attn_q.weight");
+        l.wk = UploadMat(layout, p + "attn_k.weight");
+        l.wv = UploadMat(layout, p + "attn_v.weight");
+      } else {
+        l.qkv = UploadStacked(layout, {p + "attn_q.weight", p + "attn_k.weight",
+                                       p + "attn_v.weight"});
+        if (l.qkv.rows != channels)
+          throw std::runtime_error("layer " + std::to_string(il) +
+                                   ": delta-net projections have the wrong size");
         l.wg = UploadMat(layout, p + "attn_gate.weight");
         l.alpha = UploadMat(layout, p + "ssm_alpha.weight");
         l.beta = UploadMat(layout, p + "ssm_beta.weight");
@@ -1012,6 +1034,15 @@ struct Engine::Impl {
     latent_in = Alloc<float>(chunk * latent);
     latent_out = Alloc<float>(chunk * latent);
     expert_h = Alloc<float>(chunk * used * std::max(expert_hidden, 1));
+    expert_part = Alloc<float>(chunk * used * latent);
+    {
+      std::vector<int> ids(chunk * used);
+      for (std::size_t i = 0; i < ids.size(); ++i)
+        ids[i] = static_cast<int>(i);
+      slot_identity = Alloc<int>(ids.size());
+      NANO_HIP(hipMemcpy(slot_identity, ids.data(), ids.size() * sizeof(int),
+                         hipMemcpyHostToDevice));
+    }
     logits = Alloc<float>(c.vocab_size);
     logits_rows = 1;
   }
@@ -1019,25 +1050,37 @@ struct Engine::Impl {
   // ---- Launch helpers ----
   void Gemm(const DevMat& m, const float* x, int xstride, float* y, int ystride,
             int n_tokens) const {
-    const dim3 grid(static_cast<unsigned>(m.rows), static_cast<unsigned>(n_tokens));
-    const dim3 block(kGemmBlock);
-    switch (m.fmt) {
-      case kF32:
-        hipLaunchKernelGGL(GemmKernel<kF32>, grid, block, 0, nullptr, m.q, m.scale,
-                           m.offset, m.sub, m.cols, x, xstride, y, ystride);
-        break;
-      case kF16:
-        hipLaunchKernelGGL(GemmKernel<kF16>, grid, block, 0, nullptr, m.q, m.scale,
-                           m.offset, m.sub, m.cols, x, xstride, y, ystride);
-        break;
-      case kI8:
-        hipLaunchKernelGGL(GemmKernel<kI8>, grid, block, 0, nullptr, m.q, m.scale,
-                           m.offset, m.sub, m.cols, x, xstride, y, ystride);
-        break;
-      default:
-        hipLaunchKernelGGL(GemmKernel<kN4>, grid, block, 0, nullptr, m.q, m.scale,
-                           m.offset, m.sub, m.cols, x, xstride, y, ystride);
-        break;
+    if (m.fmt == kNative) {
+      for (int t = 0; t < n_tokens; ++t) {
+        ::gufo::hip::LaunchQ8KBlockGEMV(
+            m.q, static_cast<::gufo::core::GgmlType>(m.gtype),
+            x + static_cast<std::size_t>(t) * xstride,
+            y + static_cast<std::size_t>(t) * ystride,
+            static_cast<std::size_t>(m.rows), static_cast<std::size_t>(m.cols),
+            nullptr);
+      }
+      return;
+    }
+    const dim3 block(256);
+    const unsigned row_blocks = Blocks(static_cast<std::size_t>(m.rows), 8);
+    if (n_tokens == 1) {
+      const dim3 grid(row_blocks, 1);
+      if (m.fmt == kF32) {
+        GemmKernel<kF32, 1><<<grid, block>>>(m.q, m.rows, m.cols, x, xstride, y,
+                                             ystride, n_tokens);
+      } else {
+        GemmKernel<kF16, 1><<<grid, block>>>(m.q, m.rows, m.cols, x, xstride, y,
+                                             ystride, n_tokens);
+      }
+    } else {
+      const dim3 grid(row_blocks, Blocks(static_cast<std::size_t>(n_tokens), 4));
+      if (m.fmt == kF32) {
+        GemmKernel<kF32, 4><<<grid, block>>>(m.q, m.rows, m.cols, x, xstride, y,
+                                             ystride, n_tokens);
+      } else {
+        GemmKernel<kF16, 4><<<grid, block>>>(m.q, m.rows, m.cols, x, xstride, y,
+                                             ystride, n_tokens);
+      }
     }
   }
 
@@ -1061,11 +1104,9 @@ struct Engine::Impl {
 
   void DeltaNet(const LayerWeights& l, Session::State& st, int il,
                 int n_tokens) const {
-    const int hd = groups * key;
     // q, k, v side by side.
-    Gemm(l.wq, cur, width, wide_a, channels, n_tokens);
-    Gemm(l.wk, cur, width, wide_a + hd, channels, n_tokens);
-    Gemm(l.wv, cur, width, wide_a + hd * (1 + updates), channels, n_tokens);
+    Gemm(l.qkv, cur, width, wide_a, channels, n_tokens);
+    prof.Mark(kStGdnProj);
     const std::size_t n = static_cast<std::size_t>(n_tokens) * channels;
     hipLaunchKernelGGL(ConvKernel, dim3(Blocks(n, 256)), dim3(256), 0, nullptr,
                        st.history[il], wide_a, l.conv, wide_b, channels, taps,
@@ -1080,19 +1121,23 @@ struct Engine::Impl {
     hipLaunchKernelGGL(L2NormKernel,
                        dim3(static_cast<unsigned>(n_tokens * vectors)), dim3(128),
                        0, nullptr, wide_b, channels, vectors, key, 1e-6F);
+    prof.Mark(kStGdnCore);
     Gemm(l.beta, cur, width, beta, updates * groups, n_tokens);
     Gemm(l.alpha, cur, width, alpha, groups, n_tokens);
     Gemm(l.wg, cur, width, gate, groups * value, n_tokens);
+    prof.Mark(kStGdnProj);
     hipLaunchKernelGGL(DeltaStepKernel,
-                       dim3(Blocks(static_cast<std::size_t>(groups) * value, 64)),
-                       dim3(64), 0, nullptr, wide_b, beta, alpha, l.ssm_dt,
+                       dim3(Blocks(static_cast<std::size_t>(groups) * value * 4, 256)),
+                       dim3(256), 0, nullptr, wide_b, beta, alpha, l.ssm_dt,
                        l.ssm_a, st.delta[il], delta_out, n_tokens, channels,
-                       groups, key, value, updates);
+                       groups, value, updates);
     hipLaunchKernelGGL(DeltaGateKernel,
                        dim3(static_cast<unsigned>(n_tokens * groups)), dim3(64), 0,
                        nullptr, delta_out, gate, l.ssm_norm,
                        config.rms_norm_epsilon, groups, value);
+    prof.Mark(kStGdnCore);
     Gemm(l.wo, delta_out, groups * value, update, width, n_tokens);
+    prof.Mark(kStGdnOut);
   }
 
   void Attention(const LayerWeights& l, Session::State& st, int il,
@@ -1104,6 +1149,7 @@ struct Engine::Impl {
     Gemm(l.wv, cur, width,
          st.values[il] + static_cast<std::size_t>(past) * head_width, head_width,
          n_tokens);
+    prof.Mark(kStAttnProj);
     hipLaunchKernelGGL(AttentionKernel,
                        dim3(static_cast<unsigned>(heads),
                             static_cast<unsigned>(n_tokens)),
@@ -1112,7 +1158,9 @@ struct Engine::Impl {
                        static_cast<int>(options.max_context), attn_out, past,
                        heads, head_width,
                        1.0F / std::sqrt(static_cast<float>(head_width)));
+    prof.Mark(kStAttnCore);
     Gemm(l.wo, attn_out, heads * head_width, update, width, n_tokens);
+    prof.Mark(kStAttnProj);
   }
 
   void Moe(const LayerWeights& l, int n_tokens) const {
@@ -1122,23 +1170,24 @@ struct Engine::Impl {
                        route_logits, l.probs_bias, route_ids, route_weights,
                        experts, used, config.expert_weights_scale,
                        config.expert_weights_norm ? 1 : 0);
+    prof.Mark(kStRoute);
     Gemm(l.latent_down, routed, width, latent_in, latent, n_tokens);
+    prof.Mark(kStLatentDown);
     const int hidden = l.up_exps.rows;
-    hipLaunchKernelGGL(ExpertUpKernel,
-                       dim3(static_cast<unsigned>(hidden),
-                            static_cast<unsigned>(n_tokens * used)),
-                       dim3(32), 0, nullptr, l.up_exps.nib, l.up_exps.ex,
-                       route_ids, latent_in, expert_h, used, hidden, latent);
-    hipLaunchKernelGGL(ExpertDownKernel,
-                       dim3(static_cast<unsigned>(latent),
-                            static_cast<unsigned>(n_tokens)),
-                       dim3(128), 0, nullptr, l.down_exps.nib, l.down_exps.ex,
-                       route_ids, route_weights, expert_h, latent_out, used,
-                       latent, hidden);
-    hipLaunchKernelGGL(RmsNormKernel, dim3(static_cast<unsigned>(n_tokens)),
-                       dim3(kWideBlock), 0, nullptr, latent_out, l.routed_norm,
-                       config.rms_norm_epsilon, latent);
+    const auto slots = static_cast<unsigned>(n_tokens * used);
+    ExpertKernel<1, true><<<dim3(Blocks(hidden, 32), slots), dim3(256)>>>(
+        l.up_exps.nib, l.up_exps.ex, route_ids, slot_identity, latent_in,
+        expert_h, used, hidden, latent);
+    ExpertKernel<1, false><<<dim3(Blocks(latent, 8), slots), dim3(256)>>>(
+        l.down_exps.nib, l.down_exps.ex, route_ids, slot_identity, expert_h,
+        expert_part, used, latent, hidden);
+    hipLaunchKernelGGL(ExpertCombineKernel, dim3(static_cast<unsigned>(n_tokens)),
+                       dim3(kWideBlock), 0, nullptr, expert_part, route_weights,
+                       l.routed_norm, config.rms_norm_epsilon, latent_out, used,
+                       latent);
+    prof.Mark(kStExperts);
     Gemm(l.latent_up, latent_out, latent, update, width, n_tokens);
+    prof.Mark(kStLatentUp);
     // Shared full-width expert.
     const int shared = l.up_shexp.rows;
     Gemm(l.up_shexp, cur, width, wide_a, shared, n_tokens);
@@ -1147,11 +1196,13 @@ struct Engine::Impl {
     const std::size_t n = static_cast<std::size_t>(n_tokens) * width;
     hipLaunchKernelGGL(AddKernel, dim3(Blocks(n, 256)), dim3(256), 0, nullptr,
                        update, update2, n);
+    prof.Mark(kStShared);
   }
 
   void Chunk(Session::State& st, const std::uint32_t* host_tokens, int n_tokens,
              std::size_t first_token, bool all_logits, float* host_logits,
              const LayerObserver* observer, std::vector<float>* observed) {
+    prof.Begin(n_tokens);
     NANO_HIP(hipMemcpy(tokens, host_tokens, n_tokens * sizeof(std::uint32_t),
                        hipMemcpyHostToDevice));
     const std::size_t n = static_cast<std::size_t>(n_tokens) * width;
@@ -1160,17 +1211,14 @@ struct Engine::Impl {
       const dim3 block(256);
       const DevMat& m = embedding;
       if (m.fmt == kF32) {
-        hipLaunchKernelGGL(EmbedKernel<kF32>, grid, block, 0, nullptr, m.q,
-                           m.scale, m.sub, m.cols, tokens, stream, streams,
-                           n_tokens);
+        hipLaunchKernelGGL(EmbedKernel<kF32>, grid, block, 0, nullptr, m.q, m.cols,
+                           tokens, stream, streams, n_tokens);
       } else if (m.fmt == kF16) {
-        hipLaunchKernelGGL(EmbedKernel<kF16>, grid, block, 0, nullptr, m.q,
-                           m.scale, m.sub, m.cols, tokens, stream, streams,
-                           n_tokens);
+        hipLaunchKernelGGL(EmbedKernel<kF16>, grid, block, 0, nullptr, m.q, m.cols,
+                           tokens, stream, streams, n_tokens);
       } else {
-        hipLaunchKernelGGL(EmbedKernel<kI8>, grid, block, 0, nullptr, m.q,
-                           m.scale, m.sub, m.cols, tokens, stream, streams,
-                           n_tokens);
+        hipLaunchKernelGGL(EmbedKernel<kNative>, grid, block, 0, nullptr, m.q,
+                           m.cols, tokens, stream, streams, n_tokens);
       }
     }
     for (std::size_t il = 0; il < layers.size(); ++il) {
@@ -1179,6 +1227,7 @@ struct Engine::Impl {
       Read(l.attn_read, l.attn_norm, cur, n_tokens);
       if (spec.ffn == FfnKind::kMoe)
         Read(l.moe_read, l.pre_exp_norm, routed, n_tokens);
+      prof.Mark(kStStream);
       if (spec.mixer == MixerKind::kDeltaNet) {
         DeltaNet(l, st, static_cast<int>(il), n_tokens);
       } else {
@@ -1187,6 +1236,7 @@ struct Engine::Impl {
       Write(l.attn_mix, l.attn_write, update, n_tokens);
       if (spec.ffn != FfnKind::kNone) {
         Read(l.ffn_read, l.ffn_norm, cur, n_tokens);
+        prof.Mark(kStStream);
         if (spec.ffn == FfnKind::kMoe) {
           Moe(l, n_tokens);
         } else {
@@ -1194,9 +1244,11 @@ struct Engine::Impl {
           Gemm(l.ffn_up, cur, width, wide_a, hidden, n_tokens);
           ReluSquare(wide_a, static_cast<std::size_t>(n_tokens) * hidden);
           Gemm(l.ffn_down, wide_a, hidden, update, width, n_tokens);
+          prof.Mark(kStDense);
         }
         Write(l.ffn_mix, l.ffn_write, update, n_tokens);
       }
+      prof.Mark(kStStream);
       if (observer != nullptr && *observer) {
         observed->resize(n * streams);
         NANO_HIP(hipMemcpy(observed->data(), stream,
@@ -1212,6 +1264,7 @@ struct Engine::Impl {
       return;
     }
     Read(head_read, output_norm, cur, n_tokens);
+    prof.Mark(kStStream);
     const std::size_t vocab = config.vocab_size;
     if (all_logits) {
       if (logits_rows < static_cast<std::size_t>(n_tokens)) {
@@ -1224,8 +1277,10 @@ struct Engine::Impl {
     } else {
       Gemm(output, cur + static_cast<std::size_t>(n_tokens - 1) * width, width,
            logits, static_cast<int>(vocab), 1);
+      prof.Mark(kStLogits);
       NANO_HIP(hipMemcpy(host_logits, logits, vocab * sizeof(float),
                          hipMemcpyDeviceToHost));
+      prof.Mark(kStHost);
     }
   }
 };
