@@ -51,6 +51,7 @@ gufo_extension_target(
     src/drivers.cpp
     src/provider.cpp
     src/runner.cpp
+    src/select.cpp
   LINK_LIBRARIES
     gufo_mistral5_nano_hip
     gufo_mistral5_nano

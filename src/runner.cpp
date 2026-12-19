@@ -42,6 +42,7 @@
 #include "chat_template.hpp"
 #include "engine.hpp"
 #include "model.hpp"
+#include "select.hpp"
 #include "tokenizer.hpp"
 
 namespace gufo::models::mistral5_nano {
@@ -120,6 +121,15 @@ class NanoSlot final : public cache::Slot {
   Engine::SessionBuffers buffers;
   /// Logits after the session's last token; empty when unknown.
   std::vector<float> logits;
+  /// Where the generated text stands in a tool call: 0 outside, 1 in the
+  /// header, 2 in the JSON arguments, 3 after the object closed, 4 after the
+  /// call's closing literal.
+  struct CallTrack {
+    int phase{0};
+    int depth{0};
+    bool in_string{false};
+    bool escape{false};
+  } call;
 
  private:
   friend class NanoAdapter;
@@ -615,99 +625,6 @@ struct RunnerProfile {
   }
 };
 
-// One pass over a logit row: its largest value (NaN ignored) and whether it
-// holds a NaN or +inf.
-struct RowScan {
-  float maximum{-std::numeric_limits<float>::infinity()};
-  bool nonfinite{false};
-};
-
-RowScan ScanRowScalar(const float* p, std::size_t n, RowScan scan) {
-  for (std::size_t i = 0; i < n; ++i) {
-    std::uint32_t bits;
-    std::memcpy(&bits, p + i, sizeof(bits));
-    scan.nonfinite = scan.nonfinite || (bits & 0x7fffffffU) > 0x7f800000U ||
-                     bits == 0x7f800000U;
-    scan.maximum = p[i] > scan.maximum ? p[i] : scan.maximum;
-  }
-  return scan;
-}
-
-#if defined(__x86_64__)
-__attribute__((target("avx2"))) RowScan ScanRowAvx2(const float* p, std::size_t n) {
-  __m256 best = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
-  __m256i bad = _mm256_setzero_si256();
-  const __m256i magnitude = _mm256_set1_epi32(0x7fffffff);
-  const __m256i infinity = _mm256_set1_epi32(0x7f800000);
-  std::size_t i = 0;
-  for (; i + 8 <= n; i += 8) {
-    const __m256 v = _mm256_loadu_ps(p + i);
-    best = _mm256_max_ps(v, best);  // keeps `best` when v is NaN
-    const __m256i bits = _mm256_castps_si256(v);
-    bad = _mm256_or_si256(
-        bad, _mm256_or_si256(
-                 _mm256_cmpgt_epi32(_mm256_and_si256(bits, magnitude), infinity),
-                 _mm256_cmpeq_epi32(bits, infinity)));
-  }
-  float lanes[8];
-  _mm256_storeu_ps(lanes, best);
-  RowScan scan;
-  for (const float v : lanes)
-    scan.maximum = v > scan.maximum ? v : scan.maximum;
-  scan.nonfinite = _mm256_testz_si256(bad, bad) == 0;
-  return ScanRowScalar(p + i, n - i, scan);
-}
-
-// Appends, in order, the entries of the row that are >= floor.
-__attribute__((target("avx2"))) void CollectAvx2(
-    const float* p, std::size_t n, float floor,
-    std::vector<g::TextRunnerToken>* ids, std::vector<float>* values) {
-  const __m256 f = _mm256_set1_ps(floor);
-  std::size_t i = 0;
-  for (; i + 8 <= n; i += 8) {
-    auto mask = static_cast<unsigned>(
-        _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(p + i), f, _CMP_GE_OQ)));
-    while (mask != 0) {
-      const auto k = static_cast<std::size_t>(__builtin_ctz(mask));
-      mask &= mask - 1;
-      ids->push_back(static_cast<g::TextRunnerToken>(i + k));
-      values->push_back(p[i + k]);
-    }
-  }
-  for (; i < n; ++i) {
-    if (p[i] >= floor) {
-      ids->push_back(static_cast<g::TextRunnerToken>(i));
-      values->push_back(p[i]);
-    }
-  }
-}
-#endif
-
-RowScan ScanRow(const std::vector<float>& row) {
-#if defined(__x86_64__)
-  if (__builtin_cpu_supports("avx2"))
-    return ScanRowAvx2(row.data(), row.size());
-#endif
-  return ScanRowScalar(row.data(), row.size(), {});
-}
-
-void CollectAtLeast(const std::vector<float>& row, float floor,
-                    std::vector<g::TextRunnerToken>* ids,
-                    std::vector<float>* values) {
-#if defined(__x86_64__)
-  if (__builtin_cpu_supports("avx2")) {
-    CollectAvx2(row.data(), row.size(), floor, ids, values);
-    return;
-  }
-#endif
-  for (std::size_t i = 0; i < row.size(); ++i) {
-    if (row[i] >= floor) {
-      ids->push_back(static_cast<g::TextRunnerToken>(i));
-      values->push_back(row[i]);
-    }
-  }
-}
-
 class NanoRunner final : public g::HipTextModelRunner {
  public:
   NanoRunner(std::shared_ptr<Engine> engine, text::Tokenizer tokenizer,
@@ -722,6 +639,8 @@ class NanoRunner final : public g::HipTextModelRunner {
     if (!chat_)
       throw std::runtime_error(error);
     tool_calls_ = tokenizer_.Find(text::kToolCallsOpen);
+    tool_args_ = tokenizer_.Find(text::kToolArgs);
+    call_close_ = tokenizer_.Find(text::kToolCallClose);
     think_ = tokenizer_.Find(text::kThinkOpen);
     if (tool_calls_ < 0 || think_ < 0)
       throw std::runtime_error("the tokenizer lacks the tool or reasoning tokens");
@@ -850,6 +769,7 @@ class NanoRunner final : public g::HipTextModelRunner {
          kPassTokens});
     slot.BeforeWrite(offset, offset + consumed);
     slot.logits.clear();
+    slot.call = {};
     std::vector<float> logits;
     try {
       engine_->Forward(*slot.session, prompt.subspan(offset, consumed), false,
@@ -873,7 +793,28 @@ class NanoRunner final : public g::HipTextModelRunner {
       throw std::runtime_error("mistral5-nano token selection has no logits");
     profile_.Enter();
     const auto begin = RunnerProfile::Now();
-    const auto token = Select(slot.logits, sampler);
+    // Mistral's format ends a call with its JSON object: what may follow is
+    // another call or the end of the turn, as in llama.cpp's grammar for this
+    // template. The host's call grammar adds a closing newline and then
+    // admits text, which the model, having never seen that newline, sometimes
+    // writes. Past the object only the closing literal, [TOOL_CALLS] and EOS
+    // stay selectable, and past the literal only the last two (from the row
+    // before the literal, see Advance).
+    const std::vector<float>* row = &slot.logits;
+    if (slot.call.phase >= 3 && !sampler.ForcedToken() && guard_calls_) {
+      thread_local std::vector<float> masked;
+      masked.assign(slot.logits.size(), -std::numeric_limits<float>::infinity());
+      const auto keep = [&](std::int32_t id) {
+        if (id >= 0 && static_cast<std::size_t>(id) < masked.size())
+          masked[static_cast<std::size_t>(id)] = slot.logits[static_cast<std::size_t>(id)];
+      };
+      keep(tokenizer_.eos_id());
+      keep(tool_calls_);
+      if (slot.call.phase == 3)
+        keep(call_close_);
+      row = &masked;
+    }
+    const auto token = SelectToken(*row, sampler);
     const bool stop = state.stop_at_eos() &&
                       static_cast<std::int32_t>(token) == tokenizer_.eos_id();
     if (profile_.on)
@@ -902,6 +843,14 @@ class NanoRunner final : public g::HipTextModelRunner {
       profile_.Add(RunnerProfile::kGuard, begin);
       begin = RunnerProfile::Now();
     }
+    // The token after a call's JSON object is the host grammar's closing
+    // literal, which the model never saw in training: the next token is
+    // chosen from the row before it, the one the model's own format ends on.
+    const bool keep_row = slot.call.phase == 3 && guard_calls_;
+    std::vector<float> before_close;
+    if (keep_row)
+      before_close = slot.logits;
+    TrackCall(slot.call, static_cast<std::int32_t>(token));
     // The row is reused: the pass overwrites all of it.
     std::vector<float> logits = std::move(slot.logits);
     slot.logits.clear();
@@ -921,7 +870,7 @@ class NanoRunner final : public g::HipTextModelRunner {
       begin = RunnerProfile::Now();
     }
     CheckFinite(state, logits);
-    slot.logits = std::move(logits);
+    slot.logits = keep_row ? std::move(before_close) : std::move(logits);
     if (profile_.on)
       profile_.Add(RunnerProfile::kChecks, begin);
     profile_.Token();
@@ -933,6 +882,52 @@ class NanoRunner final : public g::HipTextModelRunner {
   }
 
  private:
+  // Follows a generated token through `[TOOL_CALLS] name [ARGS] {json}`.
+  void TrackCall(NanoSlot::CallTrack& call, std::int32_t token) const {
+    if (token == tool_calls_) {
+      call = {};
+      call.phase = 1;
+      return;
+    }
+    switch (call.phase) {
+      case 1:
+        if (token == tool_args_) {
+          call = {};
+          call.phase = 2;
+        }
+        return;
+      case 2: {
+        const std::string_view piece = tokenizer_.Piece(token, false);
+        for (std::size_t i = 0; i < piece.size(); ++i) {
+          const char c = piece[i];
+          if (call.in_string) {
+            if (call.escape) {
+              call.escape = false;
+            } else if (c == '\\') {
+              call.escape = true;
+            } else if (c == '"') {
+              call.in_string = false;
+            }
+          } else if (c == '"') {
+            call.in_string = true;
+          } else if (c == '{' || c == '[') {
+            ++call.depth;
+          } else if ((c == '}' || c == ']') && --call.depth <= 0) {
+            // Bytes after the object in the same token are the closing
+            // literal (or text the grammar let through).
+            call.phase = i + 1 < piece.size() ? 4 : 3;
+            return;
+          }
+        }
+        return;
+      }
+      case 3:
+        call.phase = 4;
+        return;
+      default:
+        return;
+    }
+  }
   // A token's text. Control tokens keep their spelling, except [TOOL_CALLS],
   // which the host can only take as a marker containing '<'.
   [[nodiscard]] std::string PieceOf(std::int32_t id) const {
@@ -941,46 +936,6 @@ class NanoRunner final : public g::HipTextModelRunner {
     if (id < 0 || static_cast<std::size_t>(id) >= tokenizer_.size())
       return {};
     return std::string(tokenizer_.Piece(id, true));
-  }
-  // The token the sampler draws from `logits`. With plain temperature and
-  // min-p sampling (Nano's defaults) the sampler only keeps tokens within
-  // temperature * ln(min_p) of the best logit, sums their weights in token
-  // order and walks them in token order, so it draws the same token, from the
-  // same random number, when it is given just those tokens in that order. A
-  // row of 262,144 logits then costs two passes here instead of the sampler's
-  // exponentials, sums and divisions over all of them. Every other
-  // configuration, and any state that fixes the next token, takes the whole
-  // row.
-  [[nodiscard]] g::TextRunnerToken Select(const std::vector<float>& logits,
-                                          sampling::SamplerState& sampler) const {
-    const sampling::SamplingConfig& c = sampler.config();
-    const bool compact =
-        c.temperature > 0.0F && c.top_k == 0 && c.top_p == 1.0F &&
-        c.min_p > 0.0F && c.min_p < 1.0F && c.min_keep <= 1 &&
-        !c.penalties_enabled() && sampler.penalties().empty() &&
-        !sampler.HasConstraint() && !sampler.ForcedToken() &&
-        !sampler.SaveDrawState().pending &&
-        std::getenv("NANO_FULL_ROW_SAMPLING") == nullptr;
-    if (!compact)
-      return static_cast<g::TextRunnerToken>(sampler.Sample(logits));
-    const float maximum = ScanRow(logits).maximum;
-    // The sampler's threshold, less a margin: a token just under the
-    // threshold gets a zero weight there, which changes nothing.
-    const double threshold = static_cast<double>(maximum) +
-                             static_cast<double>(c.temperature) *
-                                 std::log(static_cast<double>(c.min_p));
-    const auto floor = static_cast<float>(threshold - 1.0e-2);
-    if (!(maximum <= std::numeric_limits<float>::max()) || !(floor < maximum))
-      return static_cast<g::TextRunnerToken>(sampler.Sample(logits));
-    thread_local std::vector<g::TextRunnerToken> kept_ids_;
-    thread_local std::vector<float> kept_logits_;
-    kept_ids_.clear();
-    kept_logits_.clear();
-    // +inf was excluded above; NaN fails the comparison, as the sampler skips
-    // it.
-    CollectAtLeast(logits, floor, &kept_ids_, &kept_logits_);
-    const auto index = static_cast<std::size_t>(sampler.Sample(kept_logits_));
-    return kept_ids_.at(index);
   }
   static void CheckFinite(g::TextRunnerState& state,
                           const std::vector<float>& logits) {
@@ -1017,6 +972,11 @@ class NanoRunner final : public g::HipTextModelRunner {
   cache::Identity identity_;
   bool durable_;
   std::int32_t tool_calls_{-1};
+  std::int32_t tool_args_{-1};
+  std::int32_t call_close_{-1};
+  // NANO_FREE_AFTER_CALL=1 lets text follow a call, to show what the guard
+  // in SelectNext removes.
+  bool guard_calls_{std::getenv("NANO_FREE_AFTER_CALL") == nullptr};
   std::int32_t think_{-1};
 };
 

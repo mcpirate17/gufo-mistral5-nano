@@ -17,6 +17,7 @@
 #include "chat_template.hpp"
 #include "engine.hpp"
 #include "model.hpp"
+#include "select.hpp"
 #include "tokenizer.hpp"
 
 namespace gufo::models::mistral5_nano {
@@ -234,7 +235,7 @@ int RunPrompt(const ext::TextPromptOptions& opt, const core::GgufReader& reader,
     std::size_t generated = 0;
     const auto generation_start = Clock::now();
     while (generated < opt.max_tokens) {
-      const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+      const auto token = static_cast<std::int32_t>(SelectToken(logits, sampler));
       sampler.Accept(static_cast<sampling::TokenId>(token));
       if (token == tokenizer.eos_id())
         break;
@@ -388,7 +389,7 @@ int RunBenchmark(const ext::TextBenchOptions& options,
           sampling::SamplerState sampler(options.sampling, history);
           const auto start = Clock::now();
           for (std::size_t i = 0; i < n_gen; ++i) {
-            const auto token = sampler.Sample(logits);
+            const auto token = SelectToken(logits, sampler);
             sampler.Accept(token);
             const std::uint32_t next[] = {static_cast<std::uint32_t>(token)};
             model.engine->Forward(*session, next, false, &logits);
