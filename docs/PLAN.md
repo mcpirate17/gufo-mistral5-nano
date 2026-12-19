@@ -25,10 +25,14 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
 
 - [x] M0 scaffold: manifest, probe, provider registration; builds out of tree.
 - [x] M1 oracle: `tools/oracle/llama_dump.cpp` dumps llama.cpp per-layer stream state and logits;
-      `tools/reference/nano_ref.py` is an independent NumPy forward read from the GGUF. On a
-      46-token prompt all 40 layers track llama.cpp (max relative error 0.3% at layer 0, 1-5%
-      by the end, top-1 agreement 97.8%). The gap is llama.cpp's GPU path (8-bit activations
-      in its quantized matmul); TODO: rerun the dump on a CPU-only context for a tight bound.
+      `tools/reference/nano_ref.py` is an independent NumPy forward read from the GGUF and
+      is the specification (it can save its own layer outputs and logits). llama.cpp is the
+      looser reference: on the 46-token prompt its HIP dump differs from the NumPy forward
+      by 0.3% at layer 0 and up to 5% later (top-1 agreement 45/46), its CPU-only dump by
+      0.8% at layer 0 and up to 18% at layer 39 (44/46), and the two llama.cpp dumps differ
+      from each other by up to 21% (43/46). So the gap is not the GPU path, as first
+      assumed; the likely cause is llama.cpp quantizing activations in its quantized matmul
+      on both backends (not confirmed in its source).
 - [~] M2 loader. Done: `src/model.{hpp,cpp}` reads the `nemochonk.*`/tokenizer metadata into
       `NanoConfig` (per-layer mixer and FFN kind, control token ids; the delta net's update
       count is derived from `ssm_beta`) and binds all 1075 tensors into `ModelLayout` with
@@ -39,8 +43,18 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       both the dense-Q4K and the original BF16 file. Not done: upload to device (moves to
       M3 with the first kernels), and storage types are not yet restricted per tensor
       beyond "small vectors are float".
-- [ ] M3 reference forward on GPU, one token at a time, plain kernels; match the oracle
-      layer by layer (G layers, A layers without indexer, dense FFN, MoE, streams, head).
+- [x] M3 reference forward on GPU (`src/engine.{hpp,hip.cpp}`): weights uploaded in 13 s
+      (48.9 GiB; Q4_K, Q6_K and Q8_0 unpacked to exact 4-bit/8-bit layouts, experts MXFP4),
+      plain kernels, one forward pass for prompt chunks and single tokens, recurrent state
+      and KV cache per session. `mistral5_nano_forward_check` on the 46-token prompt: every
+      layer within 2.1e-6 (relative to the layer's largest value) of the NumPy forward,
+      logits within 5.8e-5, top-1 46/46; chunks of 7 and token-by-token reproduce the
+      one-pass last row exactly. Against llama.cpp's CPU dump it shows the same gap as the
+      NumPy forward (44/46). `gufo prompt` and `gufo bench` run on it through drivers
+      (`src/drivers.cpp`): decode 23 tok/s, prompt 44-46 tok/s on the dense-Q4K file, both
+      below llama.cpp (37 and 540). Limits: contexts up to 2048 tokens (no indexer; larger
+      is refused), no MTP layer, no vision, one session at a time in the drivers, and the
+      indexer's `layer_norm_epsilon` use was read in llama.cpp's source, not exercised.
 - [~] M4 runner contract: tokenizer, raw-prompt bench (`gufo bench`), state for one session.
       Tokenizer done (`src/tokenizer.{hpp,cpp}`, `src/unicode_classes.*`): text to ids
       with control-token parsing, ids to bytes. It follows llama.cpp, not Mistral's own
@@ -52,8 +66,10 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       tokenizer on non-ASCII mixed-case words (not measured against mistral-common);
       special tokens of equal length that overlap are claimed lowest id first, where
       llama.cpp's order is unspecified (no such pair in this vocabulary was looked for).
-      Not done: the runner's `Tokenize`/`RenderAndTokenize`/`Decode` wiring, streaming
-      UTF-8 holdback for partial pieces, bench, session state.
+      `gufo bench` and `gufo prompt` drivers done (M3), with UTF-8 holdback in the prompt
+      driver. Not done: the serving runner (`create` is null): its
+      `Tokenize`/`RenderAndTokenize`/`Decode`, `ReasoningBudgetTags` and the cache adapter
+      it must bind (M8), so `gufo serve` and `gufo chat` do not work yet.
 - [ ] M5 batched prefill (WMMA GEMM, batched G recurrence, batched MoE). Target 3000 tok/s.
 - [ ] M6 decode tuning (fused GEMV, expert kernels). Target above 45 tok/s.
 - [~] M7 chat template, tool dialect, reasoning tags, sampling defaults; `gufo serve`.
@@ -81,7 +97,8 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       so a control token and the same characters written as text look alike until the
       runner's `Decode` separates them. `json_schema` in `[MODEL_SETTINGS]` is not
       rendered (llama.cpp never sets it; its content is unknown). Images are rejected.
-      Rendering was not compared with mistral-common. Sampling defaults, `gufo serve`.
+      Rendering was not compared with mistral-common. Sampling defaults are registered
+      (temperature 1.0, top_p 1.0, min_p 0.005). `gufo serve` is not done.
 - [ ] M8 indexer + masked attention beyond 2048 tokens; continuation cache adapter.
 - [ ] M9 MTP drafts; vision.
 

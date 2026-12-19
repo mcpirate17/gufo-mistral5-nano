@@ -46,6 +46,12 @@ g++ -std=c++17 -O1 -I LLAMA/include -I LLAMA/ggml/include -I LLAMA/common -I LLA
 ./llama_chat_ref MODEL.gguf convs.json ref.tsv [TEMPLATE.jinja]   # vocabulary only
 ```
 
+`mistral5_nano_forward_check MODEL.gguf REF_DIR [LLAMA_DIR]` (GPU, same build flag) compares
+the engine's layer outputs and logits with the NumPy forward and, optionally, a llama.cpp
+dump. REF_DIR needs `tokens.txt` and the files `tools/reference/nano_ref.py GGUF_PY_DIR
+MODEL.gguf DUMP_DIR 40 REF_DIR` saves (about 17 minutes on CPU); DUMP_DIR is a
+`tools/oracle/llama_dump.cpp` dump.
+
 Conversations marked `expect_difference` must differ from llama.cpp; the reasons are in
 `src/chat_template.hpp`.
 

@@ -47,6 +47,7 @@ endif()
 gufo_extension_target(
   NAME gufo_mistral5_nano_text
   SOURCES
+    src/drivers.cpp
     src/provider.cpp
   LINK_LIBRARIES
     gufo_mistral5_nano_hip
