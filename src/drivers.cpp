@@ -199,7 +199,7 @@ int RunPrompt(const ext::TextPromptOptions& opt, const core::GgufReader& reader,
   if (prompt.size() + opt.max_tokens > limit) {
     std::cerr << "Error: prompt (" << prompt.size() << " tokens) and output ("
               << opt.max_tokens << ") exceed the " << limit
-              << "-token context of the reference engine\n";
+              << "-token context\n";
     return 1;
   }
   if (opt.verbose) {
@@ -350,7 +350,7 @@ int RunBenchmark(const ext::TextBenchOptions& options,
         if (depth + n_prompt > limit) {
           std::cerr << "Error: pp" << n_prompt << " at depth " << depth
                     << " exceeds the " << limit
-                    << "-token context of the reference engine\n";
+                    << "-token context\n";
           return 1;
         }
         std::vector<double> runs;
@@ -375,7 +375,7 @@ int RunBenchmark(const ext::TextBenchOptions& options,
         if (prefix + n_gen > limit) {
           std::cerr << "Error: tg" << n_gen << " at depth " << depth
                     << " exceeds the " << limit
-                    << "-token context of the reference engine\n";
+                    << "-token context\n";
           return 1;
         }
         std::vector<double> runs;

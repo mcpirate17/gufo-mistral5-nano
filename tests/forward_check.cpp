@@ -105,19 +105,27 @@ int main(int argc, char** argv) {
   int failures = 0;
   double worst_ref = 0;
   double worst_llama = 0;
+  std::size_t compared = 0;  // layer passes that had reference rows
   const nano::LayerObserver observer = [&](int layer, std::size_t first,
                                            std::size_t count,
                                            std::span<const float> streams) {
-    if (first != 0 || count != T)
-      return;
+    // A long prompt arrives in several passes: each is compared with its rows.
     const auto ref = ReadFloats(ref_dir + "/l_out-" + std::to_string(layer) + ".bin");
     Diff a;
     if (ref.size() == T * S * E) {
-      for (std::size_t i = 0; i < ref.size(); ++i) {
-        a.max_abs = std::max<double>(a.max_abs, std::fabs(streams[i] - ref[i]));
+      const float* rows = ref.data() + first * S * E;
+      for (std::size_t i = 0; i < T * S * E; ++i)
         a.ref_max = std::max<double>(a.ref_max, std::fabs(ref[i]));
-      }
+      for (std::size_t i = 0; i < count * S * E; ++i)
+        a.max_abs = std::max<double>(a.max_abs, std::fabs(streams[i] - rows[i]));
       worst_ref = std::max(worst_ref, a.rel());
+      ++compared;
+    }
+    if (first != 0 || count != T) {
+      if (ref.size() == T * S * E)
+        std::printf("layer %2d rows %zu..%zu  vs reference %.2e\n", layer, first,
+                    first + count, a.rel());
+      return;
     }
     Diff b;
     if (!llama_dir.empty()) {
@@ -160,7 +168,11 @@ int main(int argc, char** argv) {
     std::printf("worst layer vs reference %.2e", worst_ref);
     if (!llama_dir.empty())
       std::printf(", vs llama.cpp %.2e", worst_llama);
-    std::printf("  (%zu layers)\n", L);
+    std::printf("  (%zu layers, %zu layer passes compared)\n", L, compared);
+    if (compared == 0) {
+      std::fprintf(stderr, "FAIL: no reference layer matched this prompt\n");
+      ++failures;
+    }
 
     const auto compare_logits = [&](const std::string& path, const char* name) {
       const auto ref = ReadFloats(path);
@@ -212,20 +224,20 @@ int main(int argc, char** argv) {
     const nano::LayerObserver batched_observer =
         [&](int layer, std::size_t first, std::size_t count,
             std::span<const float> streams) {
-          if (first != 0 || count != T)
-            return;
           const auto ref =
               ReadFloats(ref_dir + "/l_out-" + std::to_string(layer) + ".bin");
           if (ref.size() != T * S * E)
             return;
           Diff a;
-          for (std::size_t i = 0; i < ref.size(); ++i) {
-            a.max_abs = std::max<double>(a.max_abs, std::fabs(streams[i] - ref[i]));
+          const float* rows = ref.data() + first * S * E;
+          for (std::size_t i = 0; i < T * S * E; ++i)
             a.ref_max = std::max<double>(a.ref_max, std::fabs(ref[i]));
-          }
+          for (std::size_t i = 0; i < count * S * E; ++i)
+            a.max_abs = std::max<double>(a.max_abs, std::fabs(streams[i] - rows[i]));
           worst_batched = std::max(worst_batched, a.rel());
           if (layer % 8 == 7 || layer + 1 == static_cast<int>(L))
-            std::printf("batched layer %2d vs reference %.2e\n", layer, a.rel());
+            std::printf("batched layer %2d rows %zu..%zu vs reference %.2e\n", layer,
+                        first, first + count, a.rel());
         };
     engine->Reset(*session);
     std::vector<float> batched;
@@ -250,7 +262,8 @@ int main(int argc, char** argv) {
       std::printf("batched: worst layer vs reference %.2e, logits max abs diff "
                   "%.3e, argmax agreement %zu/%zu (vs exact path %zu/%zu)\n",
                   worst_batched, max_abs, agree, T, agree_exact, T);
-      if (agree_exact + 3 < T)
+      // Short prompts: at most 3 rows apart; long ones: at most 5%.
+      if (agree_exact + std::max<std::size_t>(3, T / 20) < T)
         ++failures;
     }
     const float* batched_last = batched.data() + (T - 1) * V;

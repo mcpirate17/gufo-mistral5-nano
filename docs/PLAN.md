@@ -52,9 +52,7 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       one-pass last row exactly. Against llama.cpp's CPU dump it shows the same gap as the
       NumPy forward (44/46). `gufo prompt` and `gufo bench` run on it through drivers
       (`src/drivers.cpp`): decode 23 tok/s, prompt 44-46 tok/s on the dense-Q4K file, both
-      below llama.cpp (37 and 540); see M5 and M6 for the current numbers. Limits: contexts up to 2048 tokens (no indexer; larger
-      is refused), no MTP layer, no vision, one session at a time in the drivers, and the
-      indexer's `layer_norm_epsilon` use was read in llama.cpp's source, not exercised.
+      below llama.cpp (37 and 540); see M5 and M6 for the current numbers. Limits: no MTP layer, no vision, one session at a time in the drivers. Long contexts: M8.
 - [~] M4 runner contract: tokenizer, raw-prompt bench (`gufo bench`), state for one session.
       Tokenizer done (`src/tokenizer.{hpp,cpp}`, `src/unicode_classes.*`): text to ids
       with control-token parsing, ids to bytes. It follows llama.cpp, not Mistral's own
@@ -67,9 +65,7 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       special tokens of equal length that overlap are claimed lowest id first, where
       llama.cpp's order is unspecified (no such pair in this vocabulary was looked for).
       `gufo bench` and `gufo prompt` drivers done (M3), with UTF-8 holdback in the prompt
-      driver. Not done: the serving runner (`create` is null): its
-      `Tokenize`/`RenderAndTokenize`/`Decode`, `ReasoningBudgetTags` and the cache adapter
-      it must bind (M8), so `gufo serve` and `gufo chat` do not work yet.
+      driver. The serving runner is `src/runner.{hpp,cpp}` (M7, M8).
 - [~] M5 batched prefill. Target 3000 tok/s; measured 814 tok/s at 512 tokens and 1017 at
       2048 (`gufo bench`, dense-Q4K file; llama.cpp about 540), 163 at 28 tokens and 714
       for 512 tokens at depth 1024; before this round 352, 295, 54 and 248. Done:
@@ -99,11 +95,11 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       measured. Remaining time at 2048 tokens (1.03 ms per token with stage sync): routed
       experts 37% (up 0.14, down 0.21, quantize 0.03 ms; reading every expert once per
       chunk is about 0.1 ms of that), delta-net projections 14%, delta recurrence 9%,
-      attention 9%, shared expert 6%, stream steps 5%, router 5%. Not done: an indexer,
-      so the 2048-token limit stands; a recurrence that stages a token's keys in shared
+      attention 9%, shared expert 6%, stream steps 5%, router 5%. Not done: a recurrence that stages a token's keys in shared
       memory; cheaper MXFP4 decode (negative zero removed at upload, upper lanes unused).
-- [~] M6 decode tuning. Target above 45 tok/s; measured 42.7 tok/s (128 tokens) and 41.5
-      (600), up from 38.8 and 37.7; llama.cpp gives 37.2. Done: quantized matrices stay in
+- [~] M6 decode tuning. Target above 45 tok/s; measured 43.5 tok/s (128 tokens) and 42.6
+      (600) after M8 (42.7 and 41.5 before it; prompt 765 ± 49 at 512 tokens, 1033 at
+      2048), up from 38.8 and 37.7; llama.cpp gives 37.2. Done: quantized matrices stay in
       their GGUF blocks and use Gufo's wave-per-row quantized GEMV; q, k, v and the output
       gate of a delta-net layer are one stacked matrix, beta and alpha another; a stream
       write and the reads that follow it are one kernel (the shared expert's sum is added
@@ -137,17 +133,61 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       markup, `ParseOutput` (reasoning / content / calls, with a partial mode whose results
       only grow) and `ScanToolCalls` in the host's `ToolDialect` shape, checked on fixed
       cases and a fuzz over every prefix of 24,000 outputs.
-      Not done: nothing is registered or wired, because there is no runner. The host
-      (API 0.3.113) refuses a tool marker without '<', so `[TOOL_CALLS]` cannot be a
-      dialect marker: the runner has to stream that token under another spelling (the check
-      registers `<[TOOL_CALLS]>` and compiles an argument grammar with it; the call
-      envelope grammar and the host parsers are untested). The parsers read decoded text,
-      so a control token and the same characters written as text look alike until the
-      runner's `Decode` separates them. `json_schema` in `[MODEL_SETTINGS]` is not
+      Wired through the runner (`src/runner.cpp`, `create` set): `gufo serve` answers
+      chat completions, plain and streamed, with reasoning split from content. The host
+      (API 0.3.113) refuses a tool marker without '<', so the runner streams the
+      `[TOOL_CALLS]` token as `<[TOOL_CALLS]>` and registers that as the dialect marker;
+      the host's call grammar also needs a closing literal, which is one newline after
+      the JSON object (the model's own format has none, so it writes one extra token).
+      Checked through the OpenAI-style API at temperature 0: get_weather for Boston
+      returns the name and `{"city":"Boston"}` with finish_reason tool_calls, streamed
+      too, and the turn after a tool result answers from it. `reasoning_effort` low and
+      high render different `[MODEL_SETTINGS]` (63 and 130 reasoning tokens on one
+      question). Not solved: the host parsers read decoded text, so the characters
+      `[THINK]` or `<[TOOL_CALLS]>` written by the model as plain text are taken for the
+      control token. Tool choice `required`, parallel calls, `response_format` and
+      `gufo chat` were not tried. `json_schema` in `[MODEL_SETTINGS]` is not
       rendered (llama.cpp never sets it; its content is unknown). Images are rejected.
       Rendering was not compared with mistral-common. Sampling defaults are registered
-      (temperature 1.0, top_p 1.0, min_p 0.005). `gufo serve` is not done.
-- [ ] M8 indexer + masked attention beyond 2048 tokens; continuation cache adapter.
+      (temperature 1.0, top_p 1.0, min_p 0.005).
+- [~] M8 indexer + masked attention beyond 2048 tokens; continuation cache adapter.
+      Indexer done on both paths: every token's 128-wide index key is stored per
+      attention layer (LayerNorm eps 1e-6); a token that sees more than 2048 keys scores
+      them (4 heads, relu, per-token head weights) and attends to the 2048 best, ties to
+      the lower position (llama.cpp leaves ties unspecified). Selection is a three-pass
+      radix select on the GPU. Checks against `tools/reference/nano_ref.py`, which has the
+      same indexer: (a) window forced to 16 keys (`NANO_TOPK=16`) on the 46-token prompt,
+      all 40 layers and logits: worst layer 2.6e-6, logits 4.9e-5, top-1 46/46; (b) the
+      real 2048 window on a 3000-token prompt, first 8 layers only (attention layers 3
+      and 7; the NumPy run took 69 minutes), every pass of 512 rows: worst 3.9e-6, in
+      layer 7 rows 2048..2560. Logits and layers 8 to 39 were not compared at the real
+      window, and no llama.cpp dump was made for a long prompt. The batched path on the
+      same prompt is within 1.2e-2 of the reference over those 8 layers and picks the
+      exact path's top token on 2933 of 3000 rows. Chunking stays bit-identical with the
+      indexer active (16-key window).
+      Context is no longer capped: default 65,536 tokens per session when none is given
+      (21 KiB of state per token, so 1.3 GiB), up to the model's 1,048,576 if asked.
+      Tested: `gufo bench` at depth 61,000 + 2048; through `gufo serve --context 131072`
+      a 103,770-token prompt that asked for a code on line 2 and for entry 4000 of 5200,
+      both answered correctly. Nothing longer was run.
+      Speed with context (`gufo bench`, 2048-token prompt / 128 tokens): depth 4096:
+      855 / 40.0 tok/s; 16,384: 742 / 39.4; 61,000: 500 / 36.9. Served: 15.7K-token
+      prompt 836 tok/s, 37.3K 671-738, 103.8K 520, then 33.7 tok/s decode. Decoding one
+      token mixes values in one block per 32 keys (first version: one block, 7 ms per
+      token of 34 at depth 4096). Not tuned: indexer scores (1.2 ms per token decoding).
+      Cache adapter and runner done (`src/runner.cpp`): components are a small header,
+      the logits, the recurrent state (delta-net histories and states, by piece) and per
+      attention layer three row stores (keys, values, index keys). Copies are
+      synchronous device copies; rows are never borrowed; serial plan only, so
+      `--sessions N` runs requests one at a time on the GPU. Seen working: a second turn
+      prefilled 7 tokens after reusing 463 (`reuse: live`), a tool-result turn reused 86
+      from the RAM cache. Not tried: disk cache, several sessions, cancellation mid-pass.
+      End to end: `~/ds4-halo/eval/run_eval.py`, 24 coding tasks, 1 sample, cap 49,152,
+      temperature 1.0 / top_p 1.0 / min_p 0.005: 24/24, 77,345 completion tokens, 40.3
+      minutes (32.0 tok/s overall; llama.cpp's two samples: 24/24 each, 62,494 tokens in
+      30.9 min and 73,848 in 34.0 min, 33.7 and 36.2 tok/s). That run predates the
+      one-token value mix above, when decode at depth fell to about 30 tok/s; with
+      sampling on, the served rate is 38.7 tok/s against 41 greedy (500 tokens).
 - [ ] M9 MTP drafts; vision.
 
 ## Rules

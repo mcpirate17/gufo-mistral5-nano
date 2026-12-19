@@ -54,6 +54,16 @@ MODEL.gguf DUMP_DIR 40 REF_DIR` saves (about 17 minutes on CPU); DUMP_DIR is a
 runs the batched path (`Engine::Path::kBatched`, quantized activations): looser agreement
 with the NumPy forward, and bit-identical results under every chunking it tries.
 
+`NANO_TOPK=N` gives the engine (in the forward check) and `tools/reference/nano_ref.py` an
+attention window of N keys instead of the model's 2048, so the 46-token prompt exercises
+the lightning indexer in every attention layer; `NANO_CTX=N` sets the check's context. The
+reference only needs `tokens.txt` in its DUMP_DIR; layers a llama.cpp dump lacks are not
+compared.
+
+`gufo serve ... llm --model MODEL.gguf --context N` runs the serving runner
+(`src/runner.cpp`): sessions on the engine behind the component cache. Without
+`--context` a session holds 65,536 tokens (the model's 1M would take 21 GiB each).
+
 `NANO_PREFILL=exact gufo prompt ...` reads the prompt on the float path instead of the
 batched one, and `NANO_TOKENS_OUT=FILE` writes the generated token ids: together they show
 where a batched prefill changes a greedy continuation (docs/PLAN.md, M5).

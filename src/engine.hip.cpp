@@ -484,18 +484,74 @@ __global__ void AttnMixKernel(const float* scores, int score_stride,
               : 0.0F;
     }
     __syncthreads();
+    // Each tile is summed on its own and then added, the order
+    // AttnMixTileKernel and AttnMixSumKernel reproduce.
+    float part[kH];
+#pragma unroll
+    for (int h = 0; h < kH; ++h)
+      part[h] = 0.0F;
     for (int jj = 0; jj < kTile; ++jj) {
       const int slot = j0 + jj < n ? j0 + jj : n - 1;
       const int j = list != nullptr ? list[slot] : slot;
       const float v = values[static_cast<std::size_t>(j) * kWideBlock + tid];
 #pragma unroll
       for (int h = 0; h < kH; ++h)
-        acc[h] = __builtin_fmaf(s_p[h][jj], v, acc[h]);
+        part[h] = __builtin_fmaf(s_p[h][jj], v, part[h]);
     }
+#pragma unroll
+    for (int h = 0; h < kH; ++h)
+      acc[h] += part[h];
     __syncthreads();
   }
   for (int h = 0; h < heads; ++h)
     out[(t * heads + h) * kWideBlock + tid] = acc[h] / totals[t * heads + h];
+}
+
+// AttnMixKernel for one token with a block per tile of 32 keys, for decoding:
+// the tiles' sums go to `partial` [tile][head][column] and AttnMixSumKernel adds
+// them in tile order, which gives AttnMixKernel's result bit for bit.
+__global__ void AttnMixTileKernel(const float* scores, int score_stride,
+                                  const float* values, float* partial, int n,
+                                  int heads, const int* list) {
+  constexpr int kTile = 32;
+  constexpr int kH = 16;
+  __shared__ float s_p[kH][kTile];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int j0 = static_cast<int>(blockIdx.x) * kTile;
+  for (int u = 0; u < 2; ++u) {
+    const int index = tid * 2 + u;
+    const int h = index / kTile;
+    const int j = j0 + index % kTile;
+    s_p[h][index % kTile] =
+        (h < heads && j < n)
+            ? scores[h * static_cast<std::size_t>(score_stride) + j]
+            : 0.0F;
+  }
+  __syncthreads();
+  float part[kH];
+#pragma unroll
+  for (int h = 0; h < kH; ++h)
+    part[h] = 0.0F;
+  for (int jj = 0; jj < kTile; ++jj) {
+    const int slot = j0 + jj < n ? j0 + jj : n - 1;
+    const int j = list != nullptr ? list[slot] : slot;
+    const float v = values[static_cast<std::size_t>(j) * kWideBlock + tid];
+#pragma unroll
+    for (int h = 0; h < kH; ++h)
+      part[h] = __builtin_fmaf(s_p[h][jj], v, part[h]);
+  }
+  for (int h = 0; h < heads; ++h)
+    partial[(blockIdx.x * static_cast<std::size_t>(heads) + h) * kWideBlock + tid] = part[h];
+}
+
+__global__ void AttnMixSumKernel(const float* partial, const float* totals,
+                                 float* out, int tiles, int heads) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int h = static_cast<int>(blockIdx.x);
+  float acc = 0.0F;
+  for (int tile = 0; tile < tiles; ++tile)
+    acc += partial[(static_cast<std::size_t>(tile) * heads + h) * kWideBlock + tid];
+  out[h * kWideBlock + tid] = acc / totals[h];
 }
 
 // ---- Lightning indexer --------------------------------------------------------
@@ -1213,6 +1269,7 @@ struct Engine::Impl {
   float* attn_out{nullptr};
   float* scores{nullptr};
   float* attn_tot{nullptr};
+  float* attn_part{nullptr};   // [tile][head][column], one token
   float* idx_tmp{nullptr};     // [chunk][indexer q width]
   float* idx_qt{nullptr};      // [indexer q width][chunk]
   float* idx_w{nullptr};       // [chunk][indexer heads]
@@ -1610,6 +1667,7 @@ struct Engine::Impl {
     attn_out = Alloc<float>(chunk * heads * head_width);
     scores = Alloc<float>(chunk * heads * window);
     attn_tot = Alloc<float>(chunk * heads);
+    attn_part = Alloc<float>(static_cast<std::size_t>(window + 31) / 32 * heads * kWideBlock);
     idx_tmp = Alloc<float>(chunk * std::max(idx_dim * idx_heads, 1));
     if (options.max_context > static_cast<std::uint32_t>(window)) {
       idx_qt = Alloc<float>(chunk * idx_dim * idx_heads);
@@ -1883,9 +1941,22 @@ struct Engine::Impl {
                        dim3(kWideBlock), 0, nullptr, scores, stride, attn_tot, past,
                        heads, window);
     prof.Mark(kStAttnSoft);
-    hipLaunchKernelGGL(AttnMixKernel, dim3(static_cast<unsigned>(n_tokens)),
-                       dim3(kWideBlock), 0, nullptr, scores, stride, attn_tot,
-                       st.values[il], attn_out, past, heads, sel, window);
+    if (n_tokens == 1) {
+      // One token: a block per tile of keys instead of one block for all.
+      const int n = std::min(past + 1, window);
+      const int tiles = (n + 31) / 32;
+      hipLaunchKernelGGL(AttnMixTileKernel, dim3(static_cast<unsigned>(tiles)),
+                         dim3(kWideBlock), 0, nullptr, scores, stride,
+                         st.values[il], attn_part, n, heads,
+                         past + 1 > window ? sel : nullptr);
+      hipLaunchKernelGGL(AttnMixSumKernel, dim3(static_cast<unsigned>(heads)),
+                         dim3(kWideBlock), 0, nullptr, attn_part, attn_tot,
+                         attn_out, tiles, heads);
+    } else {
+      hipLaunchKernelGGL(AttnMixKernel, dim3(static_cast<unsigned>(n_tokens)),
+                         dim3(kWideBlock), 0, nullptr, scores, stride, attn_tot,
+                         st.values[il], attn_out, past, heads, sel, window);
+    }
     prof.Mark(kStAttnMix);
     Mul(l.wo, attn_out, update, n_tokens, true);
     prof.Mark(kStAttnProj);
