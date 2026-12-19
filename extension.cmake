@@ -11,6 +11,7 @@ gufo_extension_target(
     src/probe.cpp
     src/tokenizer.cpp
     src/unicode_classes.cpp
+    src/vision_image.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
     gufo_ext_core
@@ -35,11 +36,15 @@ gufo_extension_target(
     gufo_ext_core
     gufo_ext_hip
     gufo::qwen_family
+    roc::hipblas
+    roc::hipblaslt
 )
 if(TARGET gufo_mistral5_nano_hip)
   gufo_extension_hip_sources(gufo_mistral5_nano_hip
     SOURCES
       src/engine.hip.cpp
+      src/lt_gemm.hip.cpp
+      src/vision.hip.cpp
     OPTIONS -O3
   )
 endif()
@@ -111,6 +116,15 @@ endif()
 gufo_extension_target(
   NAME mistral5_nano_forward_check
   SOURCES tests/forward_check.cpp
+  LINK_LIBRARIES gufo_mistral5_nano_hip gufo_mistral5_nano gufo_ext_runtime
+    gufo_ext_core gufo_ext_hip
+)
+
+# Vision check: the encoder's rows for PPM images against llama.cpp's CPU rows
+# (tools/vision). Needs a GPU, the mmproj and a reference directory.
+gufo_extension_target(
+  NAME mistral5_nano_vision_check
+  SOURCES tests/vision_check.cpp
   LINK_LIBRARIES gufo_mistral5_nano_hip gufo_mistral5_nano gufo_ext_runtime
     gufo_ext_core gufo_ext_hip
 )

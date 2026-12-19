@@ -14,7 +14,12 @@
 //    RenderOptions::close_final_assistant is set (the template closes it
 //    unless the message carries `prefix`);
 //  - an empty thought part is skipped;
-//  - images are rejected: the vision path is not ported.
+//  - an image part renders as the template writes it, `[IMG]` in place with
+//    no separator, expanded to the image's rows: per row of the image its
+//    `[IMG]` tokens, `[IMG_BREAK]` between rows and `[IMG_END]` after the
+//    last (mistral-common's layout, and the rows llama.cpp's mtmd feeds).
+//    llama-server instead renders a text marker for the image, which the
+//    template separates from neighbouring text like any text part.
 // The template's `json_schema` setting is not rendered (llama.cpp never sets
 // it either).
 #ifndef MISTRAL5_NANO_CHAT_TEMPLATE_HPP_
@@ -48,10 +53,21 @@ namespace gufo::models::mistral5_nano::text {
 [[nodiscard]] std::string_view ReasoningEffortName(
     const ReasoningOptions& reasoning);
 
+/// The token grid of one image: `across` [IMG] tokens per row, `down` rows.
+struct ImageGrid {
+  std::size_t across{0};
+  std::size_t down{0};
+};
+
 struct RenderOptions {
   /// End a final assistant message with EOS, as the template does for a
   /// message without `prefix`.
   bool close_final_assistant{false};
+  /// One grid per image of the request, in message then part order. Null: a
+  /// request with images is refused.
+  const std::vector<ImageGrid>* images{nullptr};
+  /// Receives, per image, the index of its first token.
+  std::vector<std::size_t>* image_first{nullptr};
 };
 
 class ChatTemplate {
@@ -62,7 +78,8 @@ class ChatTemplate {
       const Tokenizer& tokenizer, std::string* error);
 
   /// Token ids of `request`, starting with BOS. Throws std::invalid_argument
-  /// for a request the model cannot take (images, malformed tool JSON).
+  /// for a request the model cannot take (images without grids, malformed
+  /// tool JSON).
   [[nodiscard]] std::vector<std::int32_t> Render(
       const ext::ChatRequest& request, const RenderOptions& options = {}) const;
 
@@ -78,6 +95,7 @@ class ChatTemplate {
   std::int32_t results_{-1}, results_end_{-1};
   std::int32_t think_{-1}, think_end_{-1};
   std::int32_t settings_{-1}, settings_end_{-1};
+  std::int32_t img_{-1}, img_break_{-1}, img_end_{-1};  // optional
 };
 
 }  // namespace gufo::models::mistral5_nano::text

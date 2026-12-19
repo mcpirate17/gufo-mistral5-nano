@@ -266,6 +266,20 @@ __global__ void EmbedKernel(const void* q, int cols,
     streams[(t * n_stream + s) * cols + e] = value;
 }
 
+// streams[first + t][s] = rows[t], for every stream.
+__global__ void InputRowsKernel(const float* rows, float* streams, int cols,
+                                int n_stream, int first, int count) {
+  const std::size_t index =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (index >= static_cast<std::size_t>(count) * cols)
+    return;
+  const std::size_t t = index / cols;
+  const std::size_t e = index % cols;
+  const float value = rows[index];
+  for (int s = 0; s < n_stream; ++s)
+    streams[((first + t) * n_stream + s) * cols + e] = value;
+}
+
 // One pass over a token's streams in two launches. StreamStepKernel, a block
 // per 256 values of a token, applies an optional write
 //   streams[r] = sum_s mix[r][s] * streams[s] + w[r] * (update + update2)
@@ -2409,7 +2423,7 @@ struct Engine::Impl {
   void Chunk(Session::State& st, const std::uint32_t* host_tokens, int n_tokens,
              std::size_t first_token, bool all_logits, float* host_logits,
              const LayerObserver* observer, std::vector<float>* observed,
-             bool use_batched) {
+             bool use_batched, std::span<const Engine::InputRows> inputs = {}) {
     batched = use_batched;
     bpad = (n_tokens + kBatchPad - 1) / kBatchPad * kBatchPad;
     prof.Begin(n_tokens);
@@ -2430,6 +2444,21 @@ struct Engine::Impl {
       } else {
         hipLaunchKernelGGL(EmbedKernel<kNative>, grid, block, 0, queue, m.q,
                            m.cols, tokens, stream, streams, n_tokens);
+      }
+      // Image rows over their placeholder tokens; `first_token` is where this
+      // chunk starts in the call's tokens.
+      for (const Engine::InputRows& in : inputs) {
+        const std::size_t begin = std::max(in.first, first_token);
+        const std::size_t end =
+            std::min(in.first + in.count, first_token + static_cast<std::size_t>(n_tokens));
+        if (begin >= end)
+          continue;
+        const std::size_t count = end - begin;
+        hipLaunchKernelGGL(InputRowsKernel, dim3(Blocks(count * width, 256)), block,
+                           0, queue, in.rows + (begin - in.first) * width, stream,
+                           static_cast<int>(width), streams,
+                           static_cast<int>(begin - first_token),
+                           static_cast<int>(count));
       }
     }
     StreamStep(nullptr, nullptr, nullptr, nullptr, 0, n_tokens);
@@ -2577,7 +2606,8 @@ std::size_t Engine::Position(const Session& session) const {
 
 void Engine::Forward(Session& session, std::span<const std::uint32_t> tokens,
                      bool all_logits, std::vector<float>* logits,
-                     const LayerObserver* observer, Path path) const {
+                     const LayerObserver* observer, Path path,
+                     std::span<const InputRows> inputs) const {
   Impl& m = *impl_;
   const std::lock_guard<std::mutex> lock(m.mutex);
   Session::State& st = *session.state;
@@ -2591,6 +2621,13 @@ void Engine::Forward(Session& session, std::span<const std::uint32_t> tokens,
   for (const std::uint32_t token : tokens) {
     if (token >= m.config.vocab_size)
       throw std::runtime_error("token outside the vocabulary");
+  }
+  std::size_t covered = 0;
+  for (const InputRows& in : inputs) {
+    if (in.rows == nullptr || in.first < covered || in.count > tokens.size() ||
+        in.first > tokens.size() - in.count)
+      throw std::runtime_error("input rows outside the tokens or out of order");
+    covered = in.first + in.count;
   }
   const std::size_t vocab = m.config.vocab_size;
   if (logits != nullptr)
@@ -2609,9 +2646,11 @@ void Engine::Forward(Session& session, std::span<const std::uint32_t> tokens,
       }
     }
     m.Chunk(st, tokens.data() + at, static_cast<int>(n), at, all_logits, out,
-            observer, &observed, path == Path::kBatched);
+            observer, &observed, path == Path::kBatched, inputs);
   }
 }
+
+std::size_t Engine::Width() const { return impl_->width; }
 
 Engine::SessionBuffers Engine::Buffers(Session& session) const {
   const Impl& m = *impl_;

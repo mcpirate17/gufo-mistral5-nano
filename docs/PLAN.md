@@ -52,7 +52,7 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       one-pass last row exactly. Against llama.cpp's CPU dump it shows the same gap as the
       NumPy forward (44/46). `gufo prompt` and `gufo bench` run on it through drivers
       (`src/drivers.cpp`): decode 23 tok/s, prompt 44-46 tok/s on the dense-Q4K file, both
-      below llama.cpp (37 and 540); see M5 and M6 for the current numbers. Limits: no MTP layer, no vision, one session at a time in the drivers. Long contexts: M8.
+      below llama.cpp (37 and 540); see M5 and M6 for the current numbers. Limits: no MTP layer, one session at a time in the drivers (vision: M9). Long contexts: M8.
 - [~] M4 runner contract: tokenizer, raw-prompt bench (`gufo bench`), state for one session.
       Tokenizer done (`src/tokenizer.{hpp,cpp}`, `src/unicode_classes.*`): text to ids
       with control-token parsing, ids to bytes. It follows llama.cpp, not Mistral's own
@@ -295,7 +295,52 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       (91 served from a cached frontier), 0 leaks, 22 of 22 tool calls; the 40-request
       tool test as before (39 clean, 1 with a sentence before the calls). Not covered:
       `tool_choice: none` with tools listed still leaves `[TOOL_CALLS]` selectable.
-- [ ] M9 MTP drafts; vision.
+- [ ] M9 MTP drafts (assessed under M6, not built).
+- [x] M9 vision: image input through the mmproj (`--mmproj`, projector type `pixtral`):
+      a 30-block ViT (width 2048, 16 heads, RMS norms, 2-D rotary positions, SwiGLU),
+      2x2 patch merger, two-layer projector, 3.14 GiB on the GPU as stored (BF16).
+      `src/vision_image.cpp` plans the grid and resizes on the CPU as llama.cpp's mtmd
+      does (longest side 1540, sides up to multiples of 28, OpenCV bicubic, at most
+      2116 image rows, llama.cpp's default cap; `NANO_IMAGE_MAX_TOKENS` raises it to
+      the model's 3025); `src/vision.hip.cpp` runs the tower: BF16 matrices through
+      hipBLASLt with inputs rounded to BF16, attention through hipBLAS. The rounding
+      follows llama.cpp's CPU path on purpose (half floats in the patch convolution
+      and for queries, keys and values; BF16 inputs to every BF16 matrix), so that the
+      two can be compared. The engine takes input rows in place of token embeddings
+      (`Engine::InputRows`); the runner decodes and resizes in `PreparePrompt`,
+      encodes when a prefill first reaches the image, keeps the rows of the last 8
+      images, and gives the cache an identity over pixels and positions, so a prefix
+      is reused only with the same image in the same place. The template writes an
+      image in place: per image row its `[IMG]` tokens, `[IMG_BREAK]` between rows,
+      `[IMG_END]` last. `detail: low` caps the longer side at 504 pixels.
+      Measured (12 synthetic images, 40x40 to 2000x2000, `tools/vision`):
+      - Grids and row counts equal llama.cpp's on all 12 (5 to 2161 rows), and the
+        served prompt token counts equal llama-server's on all 12 (31 to 2189).
+      - Rows against llama.cpp's CPU rows (`mistral5_nano_vision_check`): median row
+        cosine 0.9977 (the 5-row image) to 0.99999, mean 0.9916 to 0.9998, relative
+        error 2.1% to 14.7%; 0 to 5.3% of an image's rows fall below cosine 0.97
+        (worst single row 0.16). That is the tower, not this port: the first block
+        agrees to 1e-4 and the difference grows from block to block, and llama.cpp
+        against itself with flash attention off (keys and values float instead of
+        half) differs more on 11 of the 12: relative error 5.8% to 17.4%, 0 to 9.1%
+        of rows below 0.97. With float weights and no rounding (`NANO_VISION_F32=1`,
+        6.2 GiB) the port is no closer. The check passes on median >= 0.995 and
+        mean >= 0.98.
+      - End to end (`tools/vision/image_test.py`, temperature 0): 12 of 12 answered
+        correctly (text, numbers, code, shapes, colours, a chart, a 1600x900
+        screenshot) in OpenAI and in Anthropic format; llama.cpp with the same mmproj
+        also 12 of 12, 10 answers word for word the same. Also seen: two images in one
+        message, a follow-up turn reusing the image prefix (259 cached tokens), five
+        same-sized images of different colours not confused by the cache, an
+        undecodable image refused with 400.
+      - Cost: encode 0.05 s (4 rows) to 0.5 s (300 rows), 1.3 s (659), 7.2 s (1735),
+        10.6 s (2161: the score matrices dominate); scratch up to 3.0 GiB while
+        encoding, freed after. GPU memory in use after load at 131,072 context:
+        64.3 GiB. Text is unchanged: `gufo bench` tg600 47.2, pp2048 1086 tok/s;
+        forward checks and the 40-request tool test as before.
+      Not done: images inside a rewritten span of a realigned prompt keep the
+      rendered tokens; no test with JPEG or WebP input, with photographs, or with more
+      than two images; the encode time of large images is untuned.
 
 ## Rules
 

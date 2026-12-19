@@ -66,6 +66,14 @@
         "linux"
       ],
       "role": "test"
+    },
+    "mistral5_nano_vision_check": {
+      "requires": [
+        "testing",
+        "hip",
+        "linux"
+      ],
+      "role": "test"
     }
   },
   "licenses": [

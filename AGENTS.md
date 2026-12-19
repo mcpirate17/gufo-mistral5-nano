@@ -83,6 +83,28 @@ requests (single, parallel, streamed) to a running server and counts calls, malf
 arguments and content beside a call. The device target links
 `gufo::qwen_family` for Gufo's quantized GEMV and WMMA GEMM, an experimental surface.
 
+`gufo serve ... llm --model MODEL.gguf --mmproj MMPROJ.gguf` adds image input
+(`src/vision_image.cpp`, `src/vision.hip.cpp`, `src/lt_gemm.*` copied from Gufo).
+`mistral5_nano_vision_check MMPROJ.gguf REF_DIR IMAGE.ppm...` (GPU, loads only the tower)
+compares its rows with llama.cpp's CPU rows; make the images and the reference with
+
+```sh
+python3 tools/vision/make_images.py IMG_DIR          # needs Pillow; PNG, PPM, cases.json
+g++ -std=c++17 -O1 -I LLAMA/include -I LLAMA/ggml/include -I LLAMA/tools/mtmd \
+  tools/vision/llama_mm_ref.cpp -L LLAMA/build-cpu/bin -lmtmd -lllama -lggml -lggml-base \
+  -Wl,-rpath,LLAMA/build-cpu/bin -o llama_mm_ref    # build-cpu needs -DLLAMA_BUILD_TOOLS=ON
+MM_WIDTH=3072 ./llama_mm_ref MODEL.gguf MMPROJ.gguf REF_DIR IMG_DIR/*.ppm
+```
+
+`MM_NO_FLASH=1` makes a second reference (plain attention) that shows how far llama.cpp
+moves under rounding alone; `MM_TRACE=DIR` and the port's `NANO_VISION_TRACE=DIR` write
+the same intermediate nodes for a block-by-block comparison. `NANO_VISION_F32=1` runs the
+tower with float weights and no input rounding, `NANO_VISION_GELU_ERF=1` uses the exact
+GELU in the projector instead of llama.cpp's tanh form, `NANO_IMAGE_MAX_TOKENS=N` changes
+the cap on image rows (default 2116), `NANO_VISION_LOG=1` prints each encode.
+`tools/vision/image_test.py URL IMG_DIR [openai|anthropic]` asks a running server one
+question per image and checks the answers.
+
 Conversations marked `expect_difference` must differ from llama.cpp; the reasons are in
 `src/chat_template.hpp`.
 

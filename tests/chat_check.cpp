@@ -571,7 +571,37 @@ void RequestCases(const text::ChatTemplate& tmpl, const text::Tokenizer& tok) {
     } catch (const std::invalid_argument&) {
       threw = true;
     }
-    Expect(threw, "image input is rejected");
+    Expect(threw, "image input without a grid is rejected");
+  }
+  {
+    // Images in place: per image row its [IMG] tokens, [IMG_BREAK] between
+    // rows, [IMG_END] after the last; no separator around an image.
+    ext::ChatRequest r({{ChatRole::kUser, "onetwo"}});
+    r.messages[0].images.push_back({.offset = 3});
+    r.messages[0].images.push_back({.offset = 6});
+    const std::vector<text::ImageGrid> grids = {{2, 2}, {1, 1}};
+    std::vector<std::size_t> first;
+    text::RenderOptions options;
+    options.images = &grids;
+    options.image_first = &first;
+    ExpectEq(show(r, options),
+             "<s>" + settings + "[INST]one[IMG][IMG][IMG_BREAK][IMG][IMG][IMG_END]"
+             "two[IMG][IMG_END][/INST]",
+             "image grids");
+    const auto ids = tmpl.Render(r, options);
+    Expect(first.size() == 4 && first[2] < ids.size() &&
+               ids[first[2]] == tok.Find("[IMG]") &&
+               ids[first[3]] == tok.Find("[IMG]") && first[3] > first[2] + 5,
+           "image positions");
+    const std::vector<text::ImageGrid> one = {{2, 2}};
+    options.images = &one;
+    bool threw = false;
+    try {
+      (void)tmpl.Render(r, options);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    Expect(threw, "image without a grid is rejected");
   }
   {
     ext::ChatRequest r({{ChatRole::kUser, "q1"},

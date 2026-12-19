@@ -69,13 +69,26 @@ public:
   void Reset(Session& session) const;
   [[nodiscard]] std::size_t Position(const Session& session) const;
 
+  /// Input rows that replace token embeddings: `count` device rows of the
+  /// model's width at `rows` stand in for tokens[first, first + count). The
+  /// tokens there are placeholders and still have to be in the vocabulary.
+  struct InputRows {
+    std::size_t first{0};
+    std::size_t count{0};
+    const float* rows{nullptr};
+  };
+
   /// Appends `tokens` to the session and returns logits: one row for the last
-  /// token, or one row per token with `all_logits`. Throws std::runtime_error
-  /// on a device failure, a token outside the vocabulary or a full context.
+  /// token, or one row per token with `all_logits`. `inputs` (image rows) must
+  /// be sorted, disjoint and inside `tokens`. Throws std::runtime_error on a
+  /// device failure, a token outside the vocabulary or a full context.
   void Forward(Session& session, std::span<const std::uint32_t> tokens,
                bool all_logits, std::vector<float>* logits,
                const LayerObserver* observer = nullptr,
-               Path path = Path::kExact) const;
+               Path path = Path::kExact,
+               std::span<const InputRows> inputs = {}) const;
+  /// Width of an input row.
+  [[nodiscard]] std::size_t Width() const;
 
   /// A session's device buffers, for checkpoints. Row buffers hold one row per
   /// token and are valid up to the session's position; recurrent blocks are

@@ -2,6 +2,8 @@
 
 #include <gufo/ext/json.hpp>
 
+#include <algorithm>
+
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -265,6 +267,9 @@ std::optional<ChatTemplate> ChatTemplate::Create(const Tokenizer& tokenizer,
       return std::nullopt;
     }
   }
+  t.img_ = tokenizer.Find("[IMG]");
+  t.img_break_ = tokenizer.Find("[IMG_BREAK]");
+  t.img_end_ = tokenizer.Find("[IMG_END]");
   if (t.bos_ < 0 || t.eos_ < 0) {
     if (error) *error = "BOS or EOS token is missing";
     return std::nullopt;
@@ -285,12 +290,14 @@ std::vector<std::int32_t> ChatTemplate::Render(
   const auto& messages = request.messages;
   std::size_t last_user = messages.size();
   for (std::size_t i = 0; i < messages.size(); ++i) {
-    if (!messages[i].images.empty()) {
+    if (!messages[i].images.empty() &&
+        (options.images == nullptr || img_ < 0 || img_break_ < 0 || img_end_ < 0)) {
       throw std::invalid_argument("model does not support image input");
     }
     if (RoleOf(messages[i]) == ChatRole::kUser) last_user = i;
   }
   const bool keep_thoughts = request.reasoning.preserve_thinking.value_or(true);
+  std::size_t next_image = 0;
 
   // The template's `content` macro. `text` says whether the role group
   // already holds text that the next text must be separated from.
@@ -313,6 +320,35 @@ std::vector<std::int32_t> ChatTemplate::Render(
       separate = false;
       *text = false;
     };
+    if (!message.images.empty()) {
+      // Text up to each image's offset, then the image's tokens in place.
+      std::vector<const ChatMessage::ImagePart*> order;
+      for (const auto& image : message.images) order.push_back(&image);
+      std::stable_sort(order.begin(), order.end(),
+                       [](const auto* a, const auto* b) { return a->offset < b->offset; });
+      std::size_t from = 0;
+      for (const auto* image : order) {
+        const std::size_t at = std::min(std::max(image->offset, from),
+                                        message.content.size());
+        write_text(std::string_view(body).substr(from, at - from));
+        from = at;
+        if (next_image >= options.images->size())
+          throw std::invalid_argument("image without a token grid");
+        const ImageGrid& grid = (*options.images)[next_image++];
+        if (grid.across == 0 || grid.down == 0)
+          throw std::invalid_argument("image with an empty token grid");
+        if (options.image_first != nullptr)
+          options.image_first->push_back(out.size());
+        for (std::size_t y = 0; y < grid.down; ++y) {
+          out.insert(out.end(), grid.across, img_);
+          out.push_back(y + 1 == grid.down ? img_end_ : img_break_);
+        }
+        separate = false;
+        *text = false;
+      }
+      write_text(std::string_view(body).substr(from));
+      return;
+    }
     if (message.parts.empty() || message.role != ChatRole::kAssistant) {
       if (message.role == ChatRole::kAssistant) write_thought(message.thought);
       write_text(body);

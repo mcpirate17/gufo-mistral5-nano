@@ -19,15 +19,20 @@
 #include <gufo/ext/adapter.hpp>
 #include <gufo/ext/cache.hpp>
 #include <gufo/ext/component_cache_resources.hpp>
+#include <gufo/ext/crypto.hpp>
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/host_budget.hpp>
+#include <gufo/ext/image.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <filesystem>
 #include <limits>
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -44,6 +49,8 @@
 #include "model.hpp"
 #include "select.hpp"
 #include "tokenizer.hpp"
+#include "vision.hpp"
+#include "vision_image.hpp"
 
 namespace gufo::models::mistral5_nano {
 namespace {
@@ -107,6 +114,82 @@ bool Covered(std::vector<std::pair<std::size_t, std::size_t>> ranges,
 
 class NanoAdapter;
 
+/// One image of a request: its pixels, prepared for the tower, and, once a
+/// prefill reaches it, its rows.
+struct ImageEntry {
+  vision::ImagePlan plan;
+  std::vector<float> pixels;  // PrepareImage's output
+  std::array<std::uint8_t, 32> digest{};  // of the plan and the source pixels
+  std::size_t first{0};  // prompt index of the first row's token
+  std::size_t count{0};  // rows from the tower: [IMG] and [IMG_BREAK] tokens
+  std::mutex mutex;
+  std::shared_ptr<const vision::ImageRows> rows;  // under `mutex`
+};
+
+/// What a request with images tells the runner beyond its tokens. Structure
+/// follows Gufo's in-tree Inkling 2 runner (src/models/inkling2/runner.cpp,
+/// MIT).
+struct NanoPromptContext final : g::TextPromptContext {
+  std::vector<std::shared_ptr<ImageEntry>> images;
+  std::string vision_identity;
+  /// Image rows sit at token positions.
+  [[nodiscard]] bool TokenizationIndependent() const override { return false; }
+  /// Cache identity: SHA-256 over the tower's identity and, per image, its
+  /// position, row count and pixels. A boundary at or before image k's first
+  /// row keeps the identity of the images before it.
+  void IdentifyImages() {
+    cache_prefixes.clear();
+    crypto::Sha256Hasher running;
+    const auto feed = [&](const void* p, std::size_t n) {
+      running.Update({static_cast<const std::uint8_t*>(p), n});
+    };
+    feed(vision_identity.data(), vision_identity.size());
+    for (const auto& e : images) {
+      const auto before = running.Digest();
+      cache_prefixes.push_back(
+          {e->first, e == images.front() ? std::vector<std::uint8_t>{}
+                                         : std::vector<std::uint8_t>(
+                                               before.begin(), before.end())});
+      const std::uint64_t pos[2] = {e->first, e->count};
+      feed(pos, sizeof pos);
+      feed(e->digest.data(), e->digest.size());
+    }
+    const auto full = running.Finish();
+    cache_identity.assign(full.begin(), full.end());
+  }
+  /// Images before `common` stay and images after the seam move with the
+  /// text; an image inside the rewritten span keeps the rendered tokens (its
+  /// rows are two kinds of token, which FindPlaceholderRun does not match).
+  [[nodiscard]] std::shared_ptr<const g::TextPromptContext> Realigned(
+      std::span<const g::TextRunnerToken>, std::size_t common, std::size_t seam,
+      std::size_t aligned_seam) const override {
+    auto out = std::make_shared<NanoPromptContext>();
+    out->vision_identity = vision_identity;
+    for (const auto& e : images) {
+      if (e->first + e->count <= common) {
+        out->images.push_back(e);
+      } else if (e->first >= seam) {
+        auto moved = std::make_shared<ImageEntry>();
+        moved->plan = e->plan;
+        moved->pixels = e->pixels;
+        moved->digest = e->digest;
+        moved->count = e->count;
+        moved->first = e->first - seam + aligned_seam;
+        {
+          const std::lock_guard lock(e->mutex);
+          moved->rows = e->rows;
+        }
+        out->images.push_back(std::move(moved));
+      } else {
+        return nullptr;
+      }
+    }
+    if (!out->images.empty())
+      out->IdentifyImages();
+    return out;
+  }
+};
+
 /// One execution slot: a session, its frontier logits and the state of a
 /// restore in progress.
 class NanoSlot final : public cache::Slot {
@@ -141,6 +224,8 @@ class NanoSlot final : public cache::Slot {
     bool tools_seen{false};
     bool think_open{false};
   } track;
+  /// The current request's images (SetPromptContext); null without any.
+  std::shared_ptr<const NanoPromptContext> prompt;
 
  private:
   friend class NanoAdapter;
@@ -648,12 +733,17 @@ struct RunnerProfile {
 class NanoRunner final : public g::HipTextModelRunner {
  public:
   NanoRunner(std::shared_ptr<Engine> engine, text::Tokenizer tokenizer,
-             std::uint32_t max_context, cache::Identity identity, bool durable)
+             std::uint32_t max_context, cache::Identity identity, bool durable,
+             std::unique_ptr<vision::Encoder> vision, std::string vision_identity)
       : engine_(std::move(engine)),
         tokenizer_(std::move(tokenizer)),
         max_context_(max_context),
         identity_(std::move(identity)),
-        durable_(durable) {
+        durable_(durable),
+        vision_(std::move(vision)),
+        vision_identity_(std::move(vision_identity)) {
+    if (vision_ && vision_->width() != engine_->Width())
+      throw std::runtime_error("the mmproj's rows do not fit this model");
     std::string error;
     chat_ = text::ChatTemplate::Create(tokenizer_, &error);
     if (!chat_)
@@ -684,6 +774,7 @@ class NanoRunner final : public g::HipTextModelRunner {
     d.model_id = std::string(kModelId);
     d.state_abi = std::string(kStateAbi);
     d.max_context = max_context_;
+    d.capabilities.supports_vision = vision_ != nullptr;
     d.capabilities.incremental_prefill = true;
     d.capabilities.final_token_advance_required = false;
     d.capabilities.incremental_text_is_exact = true;
@@ -701,10 +792,18 @@ class NanoRunner final : public g::HipTextModelRunner {
   }
   [[nodiscard]] g::TextRunnerResourceClaim ResourceClaim() const override {
     g::TextRunnerResourceClaim c;
-    c.resident_weights_bytes = engine_->weight_bytes();
+    c.resident_weights_bytes =
+        engine_->weight_bytes() + (vision_ ? vision_->weight_bytes() : 0);
     c.per_request_state_bytes =
         engine_->session_bytes() + engine_->config().vocab_size * sizeof(float);
+    // The tower's buffers for the largest image it takes, freed after each.
     c.temporary_scratch_bytes = 0;
+    if (vision_) {
+      const vision::ImageRules& rules = vision_->rules();
+      const int side = rules.longest_edge * 4;
+      c.temporary_scratch_bytes =
+          vision_->ScratchBytes(vision::PlanImage(rules, side, side));
+    }
     if (const std::size_t free_bytes = Engine::FreeDeviceBytes(); free_bytes != 0)
       c.state_capacity_bytes = free_bytes;
     c.retained_snapshot_capacity_bytes = g::HostSnapshotBudgetBytes();
@@ -761,6 +860,88 @@ class NanoRunner final : public g::HipTextModelRunner {
     return out;
   }
 
+  // Images: each is decoded and resized here (its grid sets how many tokens
+  // the template writes) and encoded when a prefill reaches it.
+  [[nodiscard]] std::optional<g::TextPreparedPrompt> PreparePrompt(
+      const g::ChatRequest& request) const override {
+    std::vector<std::shared_ptr<ImageEntry>> images;
+    std::vector<text::ImageGrid> grids;
+    for (const auto& message : request.messages) {
+      for (const auto& part : message.images) {
+        if (!vision_)
+          throw std::invalid_argument(
+              "image input requires the model's mmproj (--mmproj)");
+        if (!part.bytes || part.bytes->empty())
+          throw std::invalid_argument("empty image");
+        core::Image decoded;
+        try {
+          decoded = core::DecodeImage(*part.bytes);
+        } catch (const std::exception& e) {
+          throw std::invalid_argument(std::string("image decode failed: ") +
+                                      e.what());
+        }
+        // detail: low caps the longer side at 504 pixels (at most 18 x 18
+        // image rows).
+        vision::ImageRules rules = vision_->rules();
+        if (part.detail == g::ChatMessage::ImageDetail::kLow)
+          rules.longest_edge = std::min(rules.longest_edge, 504);
+        auto entry = std::make_shared<ImageEntry>();
+        const int w = static_cast<int>(decoded.width);
+        const int h = static_cast<int>(decoded.height);
+        entry->plan = vision::PlanImage(rules, w, h);
+        if (entry->plan.tokens_x <= 0 || entry->plan.tokens_y <= 0)
+          throw std::invalid_argument("image has no pixels");
+        entry->pixels = vision::PrepareImage(rules, entry->plan, decoded.pixels, w, h);
+        entry->count = entry->plan.rows() - 1;
+        crypto::Sha256Hasher hash;
+        const std::uint64_t dims[4] = {
+            decoded.width, decoded.height,
+            static_cast<std::uint64_t>(entry->plan.width),
+            static_cast<std::uint64_t>(entry->plan.height)};
+        hash.Update({reinterpret_cast<const std::uint8_t*>(dims), sizeof dims});
+        hash.Update(decoded.pixels);
+        entry->digest = hash.Finish();
+        grids.push_back({static_cast<std::size_t>(entry->plan.tokens_x),
+                         static_cast<std::size_t>(entry->plan.tokens_y)});
+        images.push_back(std::move(entry));
+      }
+    }
+    if (images.empty()) {
+      auto tokens = RenderAndTokenize(request);
+      if (!tokens)
+        return std::nullopt;
+      return g::TextPreparedPrompt{std::move(*tokens), {}};
+    }
+    std::vector<std::size_t> first;
+    text::RenderOptions options;
+    options.images = &grids;
+    options.image_first = &first;
+    const auto ids = chat_->Render(request, options);
+    if (ids.empty())
+      return std::nullopt;
+    if (first.size() != images.size())
+      throw std::logic_error("image placeholders lost");
+    auto context = std::make_shared<NanoPromptContext>();
+    for (std::size_t i = 0; i < images.size(); ++i)
+      images[i]->first = first[i];
+    context->images = std::move(images);
+    context->vision_identity = vision_identity_;
+    context->IdentifyImages();
+    return g::TextPreparedPrompt{
+        std::vector<g::TextRunnerToken>(ids.begin(), ids.end()),
+        std::move(context)};
+  }
+  /// Counts without GPU work: images are decoded for their grids, never
+  /// encoded. (The base class counts through its own PreparePrompt, which
+  /// refuses images.)
+  [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
+      const g::ChatRequest& request) const override {
+    const auto prompt = PreparePrompt(request);
+    if (!prompt)
+      return std::nullopt;
+    return prompt->tokens.size();
+  }
+
   // Called for every request, before and after any restore: the request
   // starts outside a tool call whatever the slot's last request generated.
   // (A request whose whole prompt is a cached frontier never reaches Prefill;
@@ -769,9 +950,14 @@ class NanoRunner final : public g::HipTextModelRunner {
   void SetPromptContext(
       g::TextRunnerState& state,
       std::shared_ptr<const g::TextPromptContext> context) const override {
-    if (context != nullptr)
+    const auto* c = dynamic_cast<const NanoPromptContext*>(context.get());
+    if (context != nullptr && c == nullptr)
       throw std::invalid_argument("model does not support this prompt context");
-    Require(state).slot().call = {};
+    NanoSlot& slot = Require(state).slot();
+    slot.call = {};
+    slot.prompt = c != nullptr
+                      ? std::static_pointer_cast<const NanoPromptContext>(context)
+                      : nullptr;
   }
 
   [[nodiscard]] std::unique_ptr<g::ComponentCacheResources>
@@ -818,8 +1004,24 @@ class NanoRunner final : public g::HipTextModelRunner {
     slot.call = {};
     std::vector<float> logits;
     try {
+      // Image rows this pass covers, encoded on first use. `keep` holds them
+      // until the pass has read them.
+      std::vector<Engine::InputRows> inputs;
+      std::vector<std::shared_ptr<const vision::ImageRows>> keep;
+      if (slot.prompt) {
+        for (const auto& e : slot.prompt->images) {
+          const std::size_t begin = std::max(e->first, offset);
+          const std::size_t end = std::min(e->first + e->count, offset + consumed);
+          if (begin >= end)
+            continue;
+          auto rows = RowsOf(*e);
+          inputs.push_back({begin - offset, end - begin,
+                            rows->data() + (begin - e->first) * rows->width()});
+          keep.push_back(std::move(rows));
+        }
+      }
       engine_->Forward(*slot.session, prompt.subspan(offset, consumed), false,
-                       &logits, nullptr, Engine::Path::kBatched);
+                       &logits, nullptr, Engine::Path::kBatched, inputs);
     } catch (...) {
       state.Invalidate();
       throw;
@@ -1059,6 +1261,42 @@ class NanoRunner final : public g::HipTextModelRunner {
         std::move(hooks));
   }
 
+  // The image's rows: from the entry, from the few most recent images, or
+  // from the tower.
+  [[nodiscard]] std::shared_ptr<const vision::ImageRows> RowsOf(
+      ImageEntry& e) const {
+    const std::lock_guard lock(e.mutex);
+    if (e.rows)
+      return e.rows;
+    {
+      const std::lock_guard recent(recent_mutex_);
+      for (const auto& [digest, rows] : recent_) {
+        if (digest == e.digest) {
+          e.rows = rows;
+          break;
+        }
+      }
+    }
+    if (!e.rows) {
+      const auto begin = std::chrono::steady_clock::now();
+      e.rows = vision_->Encode(e.plan, e.pixels);
+      if (e.rows->rows() != e.count)
+        throw std::logic_error("image rows do not match their tokens");
+      if (std::getenv("NANO_VISION_LOG") != nullptr) {
+        std::fprintf(stderr, "[nano vision] %dx%d pixels, %zu rows, %.2f s\n",
+                     e.plan.width, e.plan.height, e.count,
+                     std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - begin).count());
+      }
+      const std::lock_guard recent(recent_mutex_);
+      recent_.emplace_front(e.digest, e.rows);
+      if (recent_.size() > kRecentImages)
+        recent_.pop_back();
+    }
+    return e.rows;
+  }
+
+  static constexpr std::size_t kRecentImages = 8;
   std::shared_ptr<Engine> engine_;
   mutable RunnerProfile profile_;
   text::Tokenizer tokenizer_;
@@ -1066,6 +1304,11 @@ class NanoRunner final : public g::HipTextModelRunner {
   std::uint32_t max_context_;
   cache::Identity identity_;
   bool durable_;
+  std::unique_ptr<vision::Encoder> vision_;
+  std::string vision_identity_;
+  mutable std::mutex recent_mutex_;
+  mutable std::deque<std::pair<std::array<std::uint8_t, 32>,
+                               std::shared_ptr<const vision::ImageRows>>> recent_;
   std::int32_t tool_calls_{-1};
   std::int32_t tool_args_{-1};
   std::int32_t call_close_{-1};
@@ -1095,8 +1338,6 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   try {
     if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled)
       return fail("drafting is not ported yet; run without a speculative backend");
-    if (!options.vision_model_path.empty())
-      return fail("image input is not ported yet; run without --mmproj");
     if (options.lora.Requested())
       return fail("LoRA adapters are not supported");
     std::shared_ptr<const core::GgufReader> reader = options.reader;
@@ -1143,10 +1384,25 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
        << "attention_window=" << engine->attention_window() << '\n'
        << "prefill=batched-q8-activations-v1\n";
     const std::string canonical = id.str();
+    // The vision tower (--mmproj). Its identity, which image cache keys start
+    // with, names the file by size and the grid rule.
+    std::unique_ptr<vision::Encoder> tower;
+    std::string tower_identity;
+    if (!options.vision_model_path.empty()) {
+      tower = vision::Encoder::Load(options.vision_model_path, &why);
+      if (!tower)
+        return fail("mmproj: " + why);
+      std::error_code ec;
+      const auto size = std::filesystem::file_size(options.vision_model_path, ec);
+      std::ostringstream v;
+      v << "mistral5-nano-vision-v1:bytes=" << (ec ? 0 : size)
+        << ":max_tokens=" << tower->rules().max_tokens;
+      tower_identity = v.str();
+    }
     return std::make_shared<NanoRunner>(
         std::move(engine), std::move(*tokenizer), engine_options.max_context,
         cache::Identity(canonical.begin(), canonical.end()),
-        !fingerprint.empty());
+        !fingerprint.empty(), std::move(tower), std::move(tower_identity));
   } catch (const std::exception& e) {
     return fail(e.what());
   }
