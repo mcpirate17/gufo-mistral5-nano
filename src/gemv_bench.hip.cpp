@@ -1,11 +1,13 @@
-// Row-dot microbenchmark: Gufo's quantized row dot against q4k_dot.hpp's, on
-// matrices too large for any cache.
+// Kernel microbenchmarks that need no model: Gufo's quantized row dot against
+// q4k_dot.hpp's on matrices too large for any cache, and the indexer scores
+// of index_score.hpp against a wave per key.
 #include "gemv_bench.hpp"
 
 #include <hip/hip_runtime.h>
 
 #include <gufo/ext/families/qwen/kernels/prefill_quant_gemm.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -13,6 +15,7 @@
 #include <random>
 #include <vector>
 
+#include "index_score.hpp"
 #include "q4k_dot.hpp"
 
 namespace gufo::models::mistral5_nano {
@@ -67,6 +70,30 @@ __launch_bounds__(128, 4) __global__ void ReadKernel(const void* a, float* y,
     acc += __shfl_xor(acc, off);
   if (lane == 0)
     y[row] = static_cast<float>(acc & 0xFFFFU);
+}
+
+// --- indexer scores (prefill) ---
+// The reference for IndexScoreKernel (index_score.hpp): one wave per key, one
+// lane per token.
+__global__ void IdxBase(const float* qt, int q_stride, const float* keys,
+                        const float* weights, float* scores, int score_stride,
+                        int past, int n_tokens, int first_token, int heads, int dim,
+                        float scale) {
+  const int lane = static_cast<int>(threadIdx.x & 31U);
+  const int j = static_cast<int>(blockIdx.x * (blockDim.x >> 5U) + (threadIdx.x >> 5U));
+  const int t = first_token + static_cast<int>(blockIdx.y) * 32 + lane;
+  if (t >= n_tokens || j > past + t)
+    return;
+  const float* kp = keys + static_cast<std::size_t>(j) * dim;
+  float score = 0.0F;
+  for (int h = 0; h < heads; ++h) {
+    const float* qp = qt + static_cast<std::size_t>(h) * dim * q_stride + t;
+    float a = 0.0F;
+    for (int c = 0; c < dim; ++c)
+      a = __builtin_fmaf(qp[static_cast<std::size_t>(c) * q_stride], kp[c], a);
+    score += (a > 0.0F ? a : 0.0F) * weights[static_cast<std::size_t>(t) * heads + h];
+  }
+  scores[static_cast<std::size_t>(t) * score_stride + j] = score * scale;
 }
 
 void Check(hipError_t e, const char* what) {
@@ -171,6 +198,67 @@ int GemvBench(double gib, int cols) {
   }
   (void)hipFree(x);
   return 0;
+}
+
+int IndexBench(int past, int n_tokens) {
+  const int heads = 4, dim = 128, qw = heads * dim, q_stride = 2048;
+  const int total = past + n_tokens;
+  std::mt19937 rng(7);
+  std::normal_distribution<float> nd(0.0F, 1.0F);
+  std::vector<float> hq(static_cast<std::size_t>(qw) * q_stride), hk(static_cast<std::size_t>(total) * dim),
+      hw(static_cast<std::size_t>(n_tokens) * heads);
+  for (float& v : hq) v = nd(rng) * 0.3F;
+  for (float& v : hk) v = nd(rng);
+  for (float& v : hw) v = nd(rng);
+  float *q = nullptr, *k = nullptr, *w = nullptr, *s0 = nullptr, *s1 = nullptr;
+  const std::size_t sbytes = static_cast<std::size_t>(n_tokens) * total * sizeof(float);
+  Check(hipMalloc(reinterpret_cast<void**>(&q), hq.size() * 4), "q");
+  Check(hipMalloc(reinterpret_cast<void**>(&k), hk.size() * 4), "k");
+  Check(hipMalloc(reinterpret_cast<void**>(&w), hw.size() * 4), "w");
+  Check(hipMalloc(reinterpret_cast<void**>(&s0), sbytes), "s0");
+  Check(hipMalloc(reinterpret_cast<void**>(&s1), sbytes), "s1");
+  Check(hipMemcpy(q, hq.data(), hq.size() * 4, hipMemcpyHostToDevice), "q copy");
+  Check(hipMemcpy(k, hk.data(), hk.size() * 4, hipMemcpyHostToDevice), "k copy");
+  Check(hipMemcpy(w, hw.data(), hw.size() * 4, hipMemcpyHostToDevice), "w copy");
+  Check(hipMemset(s0, 0, sbytes), "s0 zero");
+  Check(hipMemset(s1, 0, sbytes), "s1 zero");
+  const float scale = 1.0F / std::sqrt(static_cast<float>(qw));
+  const auto time = [&](auto&& launch) {
+    launch();
+    Check(hipDeviceSynchronize(), "sync");
+    double best = 1e9;
+    for (int r = 0; r < 4; ++r) {
+      const auto a = std::chrono::steady_clock::now();
+      launch();
+      Check(hipDeviceSynchronize(), "sync");
+      best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count());
+    }
+    return best * 1e3;
+  };
+  const unsigned ty = static_cast<unsigned>((n_tokens + 31) / 32);
+  const double base = time([&] {
+    IdxBase<<<dim3(static_cast<unsigned>((total + 7) / 8), ty), dim3(256)>>>(
+        q, q_stride, k, w, s0, total, past, n_tokens, 0, heads, dim, scale);
+  });
+  std::printf("indexer scores, %d tokens over %d keys: a wave per key %.1f ms a layer (%.3f ms/token over 9 layers)\n",
+              n_tokens, total, base, base * 9 / n_tokens);
+  std::vector<float> h0(static_cast<std::size_t>(n_tokens) * total), h1(h0.size());
+  Check(hipMemcpy(h0.data(), s0, sbytes, hipMemcpyDeviceToHost), "s0 out");
+  const unsigned gx = static_cast<unsigned>((total + 8 * kIndexKeysPerWave - 1) / (8 * kIndexKeysPerWave));
+  const double ms = time([&] {
+    IndexScoreKernel<<<dim3(gx, ty), dim3(256)>>>(q, q_stride, k, w, s1, total, past, n_tokens, 0,
+                                                  heads, dim, scale);
+  });
+  Check(hipMemcpy(h1.data(), s1, sbytes, hipMemcpyDeviceToHost), "s1 out");
+  const bool same = std::memcmp(h0.data(), h1.data(), sbytes) == 0;
+  std::printf("  IndexScoreKernel, %d keys per wave: %.1f ms (%.2fx), %s\n", kIndexKeysPerWave, ms,
+              base / ms, same ? "bit-equal" : "DIFFERENT");
+  Check(hipFree(q), "free");
+  Check(hipFree(k), "free");
+  Check(hipFree(w), "free");
+  Check(hipFree(s0), "free");
+  Check(hipFree(s1), "free");
+  return same ? 0 : 1;
 }
 
 }  // namespace gufo::models::mistral5_nano

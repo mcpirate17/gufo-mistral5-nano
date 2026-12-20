@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <thread>
 
+#include "index_score.hpp"
 #include "q4k_dot.hpp"
 
 namespace gufo::models::mistral5_nano {
@@ -792,31 +793,8 @@ __global__ void TransposeKernel(const float* in, int in_stride, float* out,
   out[c * out_stride + t] = in[t * in_stride + c];
 }
 
-// score[t][j] = sum_h relu(q[t][h] . key[j]) * weight[t][h] * scale for the keys
-// token t sees. One wave per key, one lane per token of a group of 32; `qt` is
-// [head * dim + c][token]. Tokens that see no more than `window` keys need no
-// scores and are skipped.
-__global__ void IndexScoreKernel(const float* qt, int q_stride, const float* keys,
-                                 const float* weights, float* scores,
-                                 int score_stride, int past, int n_tokens,
-                                 int first_token, int heads, int dim, float scale) {
-  const int lane = static_cast<int>(threadIdx.x & 31U);
-  const int j = static_cast<int>(blockIdx.x * (blockDim.x >> 5U) + (threadIdx.x >> 5U));
-  const int t = first_token + static_cast<int>(blockIdx.y) * 32 + lane;
-  if (t >= n_tokens || j > past + t)
-    return;
-  const float* kp = keys + static_cast<std::size_t>(j) * dim;
-  float score = 0.0F;
-  for (int h = 0; h < heads; ++h) {
-    const float* qp = qt + static_cast<std::size_t>(h) * dim * q_stride + t;
-    float a = 0.0F;
-    for (int c = 0; c < dim; ++c)
-      a = __builtin_fmaf(qp[static_cast<std::size_t>(c) * q_stride], kp[c], a);
-    score += (a > 0.0F ? a : 0.0F) * weights[static_cast<std::size_t>(t) * heads + h];
-  }
-  scores[static_cast<std::size_t>(t) * score_stride + j] = score * scale;
-}
-
+// The batched path's scores are IndexScoreKernel (index_score.hpp): score[t][j] =
+// sum_h relu(q[t][h] . key[j]) * weight[t][h] * scale.
 // The same scores for the float path, where few tokens arrive at a time: one
 // wave per key and token, the lanes sharing each dot product. `q` is
 // [token][head * dim + c].
@@ -2285,7 +2263,8 @@ struct Engine::Impl {
                            n_tokens);
         hipLaunchKernelGGL(
             IndexScoreKernel,
-            dim3(Blocks(static_cast<std::size_t>(past + n_tokens), 8),
+            dim3(Blocks(static_cast<std::size_t>(past + n_tokens),
+                        8 * kIndexKeysPerWave),
                  Blocks(static_cast<std::size_t>(n_tokens - first_indexed), 32)),
             dim3(256), 0, queue, idx_qt, q_stride, st.index[il], idx_w,
             idx_scores, stride, past, n_tokens, first_indexed, idx_heads, idx_dim,

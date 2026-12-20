@@ -54,6 +54,9 @@ std::size_t Argmax(const float* row, std::size_t n) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc >= 2 && std::string(argv[1]) == "--index-bench")
+    return gufo::models::mistral5_nano::IndexBench(argc > 2 ? std::atoi(argv[2]) : 59000,
+                                                   argc > 3 ? std::atoi(argv[3]) : 2048);
   if (argc >= 2 && std::string(argv[1]) == "--gemv-bench")
     return gufo::models::mistral5_nano::GemvBench(argc > 2 ? std::atof(argv[2]) : 1.5,
                                                   argc > 3 ? std::atoi(argv[3]) : 3072);
