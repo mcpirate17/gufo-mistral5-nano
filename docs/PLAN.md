@@ -187,7 +187,7 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       about 17.5 ms, not 15.3, against 21.2 ms measured; the rest is the kernels that
       read no weights (stream steps, delta-net steps, attention and indexer scoring at
       depth, expert combine: about 2.5 ms) and launch cost. A faster exact Q4_K row dot
-      would be the next real gain; it would be Gufo's kernel, not this extension's.
+      was the next real gain: see the efficiency round.
 - [~] M7 chat template, tool dialect, reasoning tags, sampling defaults; `gufo serve`.
       Tool calls end the turn (round four). Mistral's format ends a call with its JSON
       object, and llama.cpp's grammar for this template admits only further calls after
@@ -269,7 +269,8 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
       synchronous device copies; rows are never borrowed; serial plan only, so
       `--sessions N` runs requests one at a time on the GPU. Seen working: a second turn
       prefilled 7 tokens after reusing 463 (`reuse: live`), a tool-result turn reused 86
-      from the RAM cache. Not tried: disk cache, several sessions, cancellation mid-pass.
+      from the RAM cache. Disk cache: see the efficiency round. Not tried: several
+      sessions, cancellation mid-pass.
       End to end: `~/ds4-halo/eval/run_eval.py`, 24 coding tasks, 1 sample, cap 49,152,
       temperature 1.0 / top_p 1.0 / min_p 0.005: 24/24, 77,345 completion tokens, 40.3
       minutes (32.0 tok/s overall; llama.cpp's two samples: 24/24 each, 62,494 tokens in
@@ -351,6 +352,70 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
         61,398 tokens, 22.8 minutes, 44.8 tok/s; forward checks including the
         3000-token one, chat check (6,047 conversations, 0 mismatches) and the
         40-request tool test (39 clean, 1 with a sentence before the calls) as before.
+- [x] Efficiency round (2026-12-19, commits 4077599, 2024251, 6a05060; `gufo bench`
+      numbers with production stopped, served numbers on the test or production server):
+      - Continuation cache. Gufo's RAM cache was already on (automatic size, up to
+        32 GiB); serving now names its limits: `--cache-ram-bytes` 12 GiB and
+        `--cache-disk` 4 GiB, 72 h (`~/ds4-halo/scripts/run-nano-gufo.sh`). Measured with
+        `tools/cache/interleave_test.py` (three conversations of 10.3K, 20.6K and 30.9K
+        tokens taking turns): every later turn resumed from RAM, 14 tokens re-read,
+        restore 6 to 13 ms, time to first token 140 to 164 ms, 12 of 12 answers right;
+        with an image in each: 9 of 9, restore at most 12.5 ms. A snapshot is 23.5 MB
+        per 1,000 tokens (244 MB at 10.3K, 668 MB at 31K), the same on disk. After a
+        server restart both conversations resumed from disk with nothing re-read
+        (restore 62 ms at 10K, 105 ms at 20K) and the disk limit held. Not explained:
+        on production one image run re-read 176 to 209 tokens on its second turns
+        (resumed from the end of the prompt instead of the end of the reply); the same
+        test on the test server re-read 14.
+      - Vision tower attention on half floats (`RunF16` in `src/lt_gemm.*`,
+        `SplitHeadsHalfKernel`, `SoftmaxHalfKernel`): q, k and v were already rounded to
+        half floats, so scores and values now go through hipBLASLt on half inputs with
+        float sums, and the probabilities are stored as halves scaled by 1024. A
+        2000x2000 image encodes in 5.3 s (11.3 before), 1600x900 in 3.8 s (7.2), 800x600
+        in 0.8 s (1.3); scratch 1.56 GiB (3.03). Against llama.cpp's rows on the 12
+        images: lowest median cosine 0.9963 (0.9977 before), lowest mean 0.9914
+        (0.9916), relative error 1.6% to 13.8% (2.1% to 14.6%). Served: 12/12 and 16/16
+        on both APIs, including three 3840x2160 photographs. What is left of a large
+        encode is the softmax (1.5 of 3.4 s of attention), bound by memory traffic: two
+        other forms of it were slower. `NANO_VISION_ATTN_F32=1` keeps the float
+        products; `NANO_VISION_PROFILE=1` prints the stages.
+      - Q4_K row dot for one token (`src/q4k_dot.hpp`): the sums of x that Gufo's row
+        dot forms per row are formed once per block of 16 rows. Bit-equal to Gufo's on
+        random rows (`forward_check --gemv-bench`): 215 GB/s against 200 at 3072
+        columns, 220 against 213 at 12288, 163 against 150 at 768; reading the bytes
+        alone gives 239. A second form (a lane reading 16 bytes once for both nibble
+        groups) was slower (157) and is not kept. tg600 47.9 to 48.8 tok/s, tg128 48.6
+        to 49.4; `NANO_NO_Q4K_DOT=1` gives Gufo's row dot.
+      - Indexer scores of a chunk (`src/index_score.hpp`): four keys per wave, so a
+        lane loads a query value once for four keys; each score is the same chain of
+        products (`forward_check --index-bench`: bit-equal, 2.05 to 2.10 times faster).
+        pp2048 at 16,384 tokens of depth 794 to 873 tok/s, at 61,000 521 to 653; a
+        served 37,296-token prompt 761 to 847 tok/s.
+      - Numbers after the round: pp512 between 650 and 910 from run to run with one
+        binary (the earlier 877 was one run), pp2048 1076 +- 37, tg128 48.7, tg600 48.6; depth 4,096: 945 /
+        46.5; 16,384: 873 / 45.5; 61,000: 653 / 42.3 to 43.2. Decode profile at short
+        context (with sync, 23.6 ms): delta-net projections 5.5, experts 4.7, logits
+        2.85, router 2.5, shared expert 1.7, stream 1.4, dense 1.0, delta-net output
+        0.9, attention projections 0.9, recurrence 0.66, combine 0.53, conv 0.47.
+        Prompt profile at 2048 (1.06 ms a token): experts down 0.21 and up 0.14,
+        delta-net projections 0.16, recurrence 0.10, shared expert 0.09, attention
+        scores 0.07, conv 0.06, stream 0.06, router 0.05.
+      - Measured and left alone. Decode at depth: the indexer's scores for one token
+        read every index key (281 MB a token at 61,000, 1.3 ms, at the memory's rate);
+        halving that needs half-float keys, which can change which 2048 keys are
+        chosen, so it is not done. `gufo bench` cannot run at 100,000 tokens of depth
+        (its context is 65,536). Not done: the recurrence staging and MXFP4 decode
+        changes named under M5, more fusing of kernels that read no weights.
+      - Smaller files, measured and not adopted (llama.cpp `llama-perplexity`, 12
+        chunks of 1024 tokens of code and prose, against the original file with BF16
+        dense weights; the file in use first):
+        dense Q4_K + head Q6_K (53.29 GB): KL 0.0315, same top token 91.0%,
+        perplexity x1.018. Head Q4_K instead (53.08 GB): KL 0.0361, 90.0%, x1.025;
+        tg600 50.3 against 48.6. Dense Q3_K (52.84 GB): KL 0.134, 84.2%, x1.101; the
+        engine has no Q3_K kernels. Dense Q5_K (53.71 GB): KL 0.0131, 93.9%, x1.004;
+        no Q5_K kernels either. The experts (MXFP4) are 46.2 of the 49.6 GiB, so the dense
+        weights decide little of the size and much of the agreement. The candidates
+        were deleted.
 - [ ] M9 MTP drafts (assessed under M6, not built).
 - [x] M9 vision: image input through the mmproj (`--mmproj`, projector type `pixtral`):
       a 30-block ViT (width 2048, 16 heads, RMS norms, 2-D rotary positions, SwiGLU),
@@ -395,8 +460,8 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
         64.3 GiB. Text is unchanged: `gufo bench` tg600 47.2, pp2048 1086 tok/s;
         forward checks and the 40-request tool test as before.
       Not done: images inside a rewritten span of a realigned prompt keep the
-      rendered tokens; the encode time of large images is untuned (M8 hardening has
-      the measurements and the format tests).
+      rendered tokens. Large images: see the efficiency round (M8 hardening has the
+      earlier measurements and the format tests).
 
 ## Rules
 

@@ -76,7 +76,11 @@ selecting, in the forward pass, in its checks, in the cache guard and outside th
 of the tokens min-p can keep; with a seed the two give the same text, which is the check
 for that shortcut (`gufo bench` and `gufo prompt` take the same shortcut, `src/select.cpp`).
 `NANO_NO_MULTI_GEMV=1` decodes with one launch per projection instead of one per group
-(same results). `NANO_FREE_AFTER_CALL=1` lets the runner sample freely after a tool call,
+(same results). `NANO_NO_Q4K_DOT=1` decodes Q4_K rows with Gufo's row dot instead of
+`src/q4k_dot.hpp` (same results). `mistral5_nano_forward_check --gemv-bench [GIB [COLS]]`
+and `--index-bench [PAST [TOKENS]]` need no model: they time the Q4_K row dot and the
+indexer-score kernel (`src/index_score.hpp`) against the forms they replaced and check
+that the results are bit-equal; run them after touching either header. `NANO_FREE_AFTER_CALL=1` lets the runner sample freely after a tool call,
 which shows what its guard removes; `NANO_FREE_CONTROL=1` likewise lifts the rule that
 control tokens invalid where the output stands are never selectable; `tools/chat/toolcall_test.py [URL]` sends 40 tool
 requests (single, parallel, streamed) to a running server and counts calls, malformed
@@ -110,10 +114,19 @@ the same intermediate nodes for a block-by-block comparison. `NANO_VISION_F32=1`
 tower with float weights and no input rounding, `NANO_VISION_GELU_ERF=1` uses the exact
 GELU in the projector instead of llama.cpp's tanh form, `NANO_IMAGE_MAX_TOKENS=N` changes
 the cap on image rows (default 2116), `NANO_VISION_LOG=1` prints each encode.
+`NANO_VISION_ATTN_F32=1` runs the tower's attention products on floats instead of half
+floats (the default, checked by `mistral5_nano_vision_check`), `NANO_VISION_PROFILE=1`
+prints an encode's time per stage.
 `tools/vision/image_test.py URL IMG_DIR [openai|anthropic]` asks a running server one
 question per image and checks the answers. `tools/vision/format_test.py URL
 [openai|anthropic] [PHOTO=word|word ...]` does the same for image formats it generates
 (JPEG, WebP, PNG with alpha or a palette, EXIF rotation, several images, a late turn).
+
+`tools/cache/interleave_test.py URL [N_CONV [TURNS [images]]]` alternates the turns of
+several long conversations on a running server and prints, per turn, what the
+continuation cache reused and how long the restore took. Serve with explicit limits
+(`--cache-ram-bytes`, `--cache-disk DIR --cache-disk-bytes N`): a snapshot is 23.5 MB per
+1,000 tokens.
 
 Conversations marked `expect_difference` must differ from llama.cpp; the reasons are in
 `src/chat_template.hpp`.
