@@ -43,6 +43,7 @@ if(TARGET gufo_mistral5_nano_hip)
   gufo_extension_hip_sources(gufo_mistral5_nano_hip
     SOURCES
       src/engine.hip.cpp
+      src/gemv_bench.hip.cpp
       src/lt_gemm.hip.cpp
       src/vision.hip.cpp
     OPTIONS -O3

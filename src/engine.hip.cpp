@@ -19,6 +19,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include "q4k_dot.hpp"
+
 namespace gufo::models::mistral5_nano {
 namespace {
 
@@ -157,10 +159,15 @@ __global__ void GemmKernel(const void* q, int rows, int cols, const float* x,
 }
 
 // Several matrix-vector products in one launch, for decoding one token: a wave
-// takes one row of one job. Each row's sum is the one the separate launches
-// compute (Gufo's quantized row dot, its Q8_0 row arithmetic, or GemmKernel's
-// float row), so the results do not change; only the launches do.
-enum GemvKind : int { kJobKQuant = 0, kJobQ8 = 1, kJobF32 = 2, kJobF16 = 3, kJobBF16 = 4 };
+// takes one row of one job, and a block of kGemvWaves rows belongs to one job.
+// Each row's sum is the one the separate launches compute (Gufo's quantized
+// row dot, its Q8_0 row arithmetic, or GemmKernel's float row), so the results
+// do not change; only the launches do.
+//
+// Q4_K rows, most of the weights a token reads, take Q4KRowDot (q4k_dot.hpp):
+// Gufo's arithmetic with the sums of x formed once per block of rows, bit-equal
+// and about 8% faster.
+enum GemvKind : int { kJobKQuant = 0, kJobQ8 = 1, kJobF32 = 2, kJobF16 = 3, kJobBF16 = 4, kJobQ4K = 5 };
 struct GemvJob {
   const void* a;
   const float* x;
@@ -169,19 +176,23 @@ struct GemvJob {
   int cols;
   int kind;
   int gtype;
+  int blocks;
 };
 constexpr int kMaxGemvJobs = 4;
+constexpr int kGemvWaves = 16;
+constexpr int kGemvMaxSubs = kQ4KMaxSubs;
 struct GemvJobs {
   GemvJob job[kMaxGemvJobs];
   int count;
 };
 
-__launch_bounds__(128, 4) __global__ void MultiGemvKernel(GemvJobs jobs) {
+__global__ void MultiGemvKernel(GemvJobs jobs) {
+  __shared__ float xs[kGemvMaxSubs];
   const std::size_t lane = threadIdx.x & 31U;
-  std::size_t row = static_cast<std::size_t>(blockIdx.x) * 4U + (threadIdx.x >> 5U);
+  int blk = static_cast<int>(blockIdx.x);
   int j = 0;
-  while (j < jobs.count && row >= static_cast<std::size_t>(jobs.job[j].rows)) {
-    row -= static_cast<std::size_t>(jobs.job[j].rows);
+  while (j < jobs.count && blk >= jobs.job[j].blocks) {
+    blk -= jobs.job[j].blocks;
     ++j;
   }
   if (j >= jobs.count)
@@ -190,8 +201,17 @@ __launch_bounds__(128, 4) __global__ void MultiGemvKernel(GemvJobs jobs) {
   const float* x = jobs.job[j].x;
   const int cols = jobs.job[j].cols;
   const int kind = jobs.job[j].kind;
+  if (kind == kJobQ4K) {
+    Q4KXSums(x, cols, xs);
+    __syncthreads();
+  }
+  const std::size_t row = static_cast<std::size_t>(blk) * kGemvWaves + (threadIdx.x >> 5U);
+  if (row >= static_cast<std::size_t>(jobs.job[j].rows))
+    return;
   float sum = 0.0F;
-  if (kind == kJobKQuant) {
+  if (kind == kJobQ4K) {
+    sum = Q4KRowDot(a, row, x, cols, xs, lane);
+  } else if (kind == kJobKQuant) {
     sum = ::gufo::hip::QuantWarpBlockDot(
         static_cast<::gufo::core::GgmlType>(jobs.job[j].gtype), a, row, x,
         static_cast<std::size_t>(cols), lane, 0, 1);
@@ -1557,6 +1577,8 @@ struct Engine::Impl {
   static constexpr int kBatchPad = 16;
   bool batched{false};
   bool multi_gemv{std::getenv("NANO_NO_MULTI_GEMV") == nullptr};
+  // NANO_NO_Q4K_DOT=1: Q4_K rows through Gufo's row dot (same sums).
+  bool q4k_dot{std::getenv("NANO_NO_Q4K_DOT") == nullptr};
   int bpad{0};
   // The stream the forward pass launches on; null is the default stream.
   hipStream_t queue{nullptr};
@@ -1988,6 +2010,12 @@ struct Engine::Impl {
   // ---- Launch helpers ----
   void Gemm(const DevMat& m, const float* x, int xstride, float* y, int ystride,
             int n_tokens) const {
+    if (m.fmt == kNative && n_tokens == 1 && multi_gemv && q4k_dot &&
+        m.gtype == static_cast<int>(::gufo::core::GgmlType::kQ4_K) &&
+        m.cols <= kGemvMaxSubs * 16) {
+      MultiGemv({{&m, x, y}});
+      return;
+    }
     if (m.fmt == kNative) {
       for (int t = 0; t < n_tokens; ++t) {
         ::gufo::hip::LaunchQ8KBlockGEMV(
@@ -2036,7 +2064,7 @@ struct Engine::Impl {
   // One launch for several products of one token (see MultiGemvKernel).
   void MultiGemv(std::initializer_list<GemvArg> args) const {
     GemvJobs jobs{};
-    std::size_t rows = 0;
+    unsigned blocks = 0;
     for (const GemvArg& arg : args) {
       GemvJob& job = jobs.job[jobs.count++];
       job.a = arg.m->q;
@@ -2046,14 +2074,19 @@ struct Engine::Impl {
       job.cols = arg.m->cols;
       job.gtype = arg.m->gtype;
       if (arg.m->fmt == kNative) {
-        job.kind = arg.m->gtype == static_cast<int>(::gufo::core::GgmlType::kQ8_0)
-                       ? kJobQ8 : kJobKQuant;
+        const auto type = static_cast<::gufo::core::GgmlType>(arg.m->gtype);
+        job.kind = type == ::gufo::core::GgmlType::kQ8_0
+                       ? kJobQ8
+                       : (type == ::gufo::core::GgmlType::kQ4_K && q4k_dot &&
+                          arg.m->cols <= kGemvMaxSubs * 16
+                              ? kJobQ4K : kJobKQuant);
       } else {
         job.kind = arg.m->fmt == kF32 ? kJobF32 : (arg.m->fmt == kBF16 ? kJobBF16 : kJobF16);
       }
-      rows += static_cast<std::size_t>(arg.m->rows);
+      job.blocks = static_cast<int>(Blocks(static_cast<std::size_t>(arg.m->rows), kGemvWaves));
+      blocks += static_cast<unsigned>(job.blocks);
     }
-    MultiGemvKernel<<<dim3(Blocks(rows, 4)), dim3(128), 0, queue>>>(jobs);
+    MultiGemvKernel<<<dim3(blocks), dim3(kGemvWaves * 32), 0, queue>>>(jobs);
   }
 
   // Applies the write of `upd` (+ `upd2`) through (mix, w), when upd is not

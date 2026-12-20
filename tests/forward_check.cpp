@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "engine.hpp"
+#include "gemv_bench.hpp"
 #include "model.hpp"
 
 namespace {
@@ -53,6 +54,9 @@ std::size_t Argmax(const float* row, std::size_t n) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc >= 2 && std::string(argv[1]) == "--gemv-bench")
+    return gufo::models::mistral5_nano::GemvBench(argc > 2 ? std::atof(argv[2]) : 1.5,
+                                                  argc > 3 ? std::atoi(argv[3]) : 3072);
   if (argc < 3) {
     std::fprintf(stderr, "usage: %s MODEL.gguf REF_DIR [LLAMA_DIR]\n", argv[0]);
     return 2;
