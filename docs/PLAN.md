@@ -416,6 +416,9 @@ decode 37 tok/s (35 at 15K context), prefill 540 tok/s.
         no Q5_K kernels either. The experts (MXFP4) are 46.2 of the 49.6 GiB, so the dense
         weights decide little of the size and much of the agreement. The candidates
         were deleted.
+      - End to end on the deployed build (6a05060, through the proxy): the 24 coding
+        tasks 24/24, 58,390 completion tokens in 20.9 minutes of task time
+        (46.5 tok/s; 44.8 before the round).
 - [ ] M9 MTP drafts (assessed under M6, not built).
 - [x] M9 vision: image input through the mmproj (`--mmproj`, projector type `pixtral`):
       a 30-block ViT (width 2048, 16 heads, RMS norms, 2-D rotary positions, SwiGLU),
