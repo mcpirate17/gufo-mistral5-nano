@@ -13,6 +13,7 @@
 #include <gufo/ext/gguf_reader.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -103,6 +104,86 @@ __global__ void SplitHeadsKernel(const float* x, float* heads, int n_pos,
   // llama.cpp's attention reads queries, keys and values as half floats.
   dst[0] = static_cast<float>(static_cast<_Float16>(a));
   dst[1] = static_cast<float>(static_cast<_Float16>(b));
+}
+
+// Half-float head layouts for the hipBLASLt attention products: the rotation
+// of SplitHeadsKernel, then heads[h][n][d] (`transpose` 0) or heads[h][d][n].
+__global__ void SplitHeadsHalfKernel(const float* x, _Float16* heads, int n_pos,
+                                     int n_head, int d_head, int patches_x,
+                                     int rope, int transpose, float freq_base) {
+  const std::size_t index =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  const int pairs = d_head / 2;
+  if (index >= static_cast<std::size_t>(n_pos) * n_head * pairs)
+    return;
+  const int pair = static_cast<int>(index % pairs);
+  const int h = static_cast<int>((index / pairs) % n_head);
+  const int n = static_cast<int>(index / (static_cast<std::size_t>(pairs) * n_head));
+  const float* src = x + (static_cast<std::size_t>(n) * n_head + h) * d_head + 2 * pair;
+  float a = src[0], b = src[1];
+  if (rope) {
+    const int half = pairs / 2;
+    const bool second = pair >= half;
+    const int i = second ? pair - half : pair;
+    const float pos = static_cast<float>(second ? n % patches_x : n / patches_x);
+    const float n_dims = static_cast<float>(d_head / 2);
+    float theta = pos * powf(freq_base, -2.0F * static_cast<float>(i) / n_dims);
+    if (second)
+      theta *= powf(freq_base, -2.0F / static_cast<float>(d_head));
+    const float c = cosf(theta), s = sinf(theta);
+    const float ra = a * c - b * s;
+    const float rb = a * s + b * c;
+    a = ra;
+    b = rb;
+  }
+  const std::size_t head = static_cast<std::size_t>(h) * n_pos * d_head;
+  if (transpose) {
+    heads[head + static_cast<std::size_t>(2 * pair) * n_pos + n] = static_cast<_Float16>(a);
+    heads[head + static_cast<std::size_t>(2 * pair + 1) * n_pos + n] = static_cast<_Float16>(b);
+  } else {
+    heads[head + static_cast<std::size_t>(n) * d_head + 2 * pair] = static_cast<_Float16>(a);
+    heads[head + static_cast<std::size_t>(n) * d_head + 2 * pair + 1] = static_cast<_Float16>(b);
+  }
+}
+
+// out[r] = softmax(scale * p[r]) * gain as half floats. The gain (a power of
+// two the caller divides out again) keeps small probabilities above the half
+// floats' subnormal range. Reading and writing the rows is what this costs
+// (about 140 GB/s on a 92x92 patch grid), so the exponential is simply taken
+// twice instead of being stored.
+__global__ void SoftmaxHalfKernel(const float* p, _Float16* out, std::size_t rows,
+                                  int cols, float scale, float gain) {
+  const std::size_t r = blockIdx.x;
+  if (r >= rows)
+    return;
+  const float* row = p + r * cols;
+  _Float16* dst = out + r * cols;
+  __shared__ float partial[256];
+  float best = -INFINITY;
+  for (int c = threadIdx.x; c < cols; c += blockDim.x)
+    best = fmaxf(best, row[c]);
+  partial[threadIdx.x] = best;
+  __syncthreads();
+  for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+    if (threadIdx.x < static_cast<unsigned>(step))
+      partial[threadIdx.x] = fmaxf(partial[threadIdx.x], partial[threadIdx.x + step]);
+    __syncthreads();
+  }
+  best = partial[0];
+  __syncthreads();
+  float sum = 0.0F;
+  for (int c = threadIdx.x; c < cols; c += blockDim.x)
+    sum += expf((row[c] - best) * scale);
+  partial[threadIdx.x] = sum;
+  __syncthreads();
+  for (int step = blockDim.x / 2; step > 0; step >>= 1) {
+    if (threadIdx.x < static_cast<unsigned>(step))
+      partial[threadIdx.x] += partial[threadIdx.x + step];
+    __syncthreads();
+  }
+  const float inv = gain / partial[0];
+  for (int c = threadIdx.x; c < cols; c += blockDim.x)
+    dst[c] = static_cast<_Float16>(expf((row[c] - best) * scale) * inv);
 }
 
 // In place: p[r] = softmax(scale * p[r]) for rows of `cols` scores.
@@ -286,6 +367,11 @@ struct Encoder::Impl {
   float eps{1e-5F}, freq_base{10000.0F};
   bool tanh_gelu{std::getenv("NANO_VISION_GELU_ERF") == nullptr};
   bool wide{std::getenv("NANO_VISION_F32") != nullptr};
+  // Attention products through hipBLASLt on half floats (the queries, keys and
+  // values are half floats already); NANO_VISION_ATTN_F32=1 keeps hipBLAS sgemm.
+  bool half_attn{std::getenv("NANO_VISION_ATTN_F32") == nullptr &&
+                 std::getenv("NANO_VISION_F32") == nullptr};
+  bool profile{std::getenv("NANO_VISION_PROFILE") != nullptr};
   std::size_t weight_bytes{0};
   std::vector<Layer> layers;
   Buffer<float> patch_w, pre_ln, input_norm, merger, img_break;
@@ -486,11 +572,11 @@ struct Encoder::Impl {
     const std::size_t n = static_cast<std::size_t>(plan.patches_x) * plan.patches_y;
     const std::size_t e = static_cast<std::size_t>(embd);
     const std::size_t per_head = n * n * sizeof(float);
-    const std::size_t batch = HeadBatch(n);
+    const std::size_t batch = half_attn ? 1 : HeadBatch(n);
     return n * e * (6 * sizeof(float) + sizeof(std::uint16_t)) +  // x, q, k, v
            n * e * 4 * sizeof(float) +                            // head layouts
            n * static_cast<std::size_t>(ffn) * (2 * sizeof(float) + sizeof(std::uint16_t)) +
-           batch * per_head;
+           batch * per_head + (half_attn ? per_head / 2 : 0);
   }
   // Heads whose score matrices are computed together (at most 2 GiB).
   static std::size_t HeadBatch(std::size_t n) {
@@ -535,11 +621,24 @@ struct Encoder::Impl {
     VIS_HIP(hipMemcpyAsync(patches.p, host.data(), host.size() * sizeof(float),
                            hipMemcpyHostToDevice, stream));
     Buffer<float> x(n * e), nx(n * e), tmp(n * e), q(n * e), k(n * e), v(n * e);
-    Buffer<float> qh(n * e), kh(n * e), vh(n * e), oh(n * e);
+    Buffer<float> qh(half_attn ? 1 : n * e), kh(half_attn ? 1 : n * e),
+        vh(half_attn ? 1 : n * e), oh(n * e);
+    Buffer<_Float16> qh16(half_attn ? n * e : 1), kh16(half_attn ? n * e : 1),
+        vt16(half_attn ? n * e : 1), p16(half_attn ? n * n : 1);
     Buffer<std::uint16_t> x16(n * e), act16(n * f);
     Buffer<float> gate(n * f), up(n * f);
-    const std::size_t head_batch = HeadBatch(n);
+    const std::size_t head_batch = half_attn ? 1 : HeadBatch(n);
     Buffer<float> scores(head_batch * n * n);
+    double t_proj = 0, t_attn = 0, t_ffn = 0, t_score = 0, t_soft = 0, t_val = 0;
+    auto t_last = std::chrono::steady_clock::now();
+    const auto lap = [&](double* into) {
+      if (!profile)
+        return;
+      VIS_HIP(hipStreamSynchronize(stream));
+      const auto now = std::chrono::steady_clock::now();
+      *into += std::chrono::duration<double>(now - t_last).count();
+      t_last = now;
+    };
 
     GemmF32(patch_w.p, patches.p, tmp.p, n, e, patch_len);
     const dim3 per_row(static_cast<unsigned>(n));
@@ -558,13 +657,43 @@ struct Encoder::Impl {
         Trace("Qcur-0", q.p, n * e);
       Gemm(l.k, nx.p, x16.p, k.p, n, e, e, true);
       Gemm(l.v, nx.p, x16.p, v.p, n, e, e, true);
+      lap(&t_proj);
+      const std::size_t head_span = n * static_cast<std::size_t>(d_head);
+      if (half_attn) {
+        hipLaunchKernelGGL(SplitHeadsHalfKernel, launch1(pairs), block, 0, stream,
+                           q.p, qh16.p, static_cast<int>(n), heads, d_head, px, 1,
+                           0, freq_base);
+        hipLaunchKernelGGL(SplitHeadsHalfKernel, launch1(pairs), block, 0, stream,
+                           k.p, kh16.p, static_cast<int>(n), heads, d_head, px, 1,
+                           0, freq_base);
+        hipLaunchKernelGGL(SplitHeadsHalfKernel, launch1(pairs), block, 0, stream,
+                           v.p, vt16.p, static_cast<int>(n), heads, d_head, px, 0,
+                           1, freq_base);
+        const float gain = 1024.0F;
+        for (std::size_t h = 0; h < static_cast<std::size_t>(heads); ++h) {
+          // scores[q][key] = q . key, then out[q] = sum of p[q][key] value[key].
+          if (!lt.RunF16(kh16.p + h * head_span, qh16.p + h * head_span, scores.p,
+                         n, n, static_cast<std::size_t>(d_head), 1.0F, stream))
+            throw std::runtime_error("vision: hipBLASLt has no half-float plan "
+                                     "for the attention scores");
+          lap(&t_score);
+          hipLaunchKernelGGL(SoftmaxHalfKernel, dim3(static_cast<unsigned>(n)),
+                             block, 0, stream, scores.p, p16.p, n,
+                             static_cast<int>(n), scale, gain);
+          lap(&t_soft);
+          if (!lt.RunF16(vt16.p + h * head_span, p16.p, oh.p + h * head_span, n,
+                         static_cast<std::size_t>(d_head), n, 1.0F / gain, stream))
+            throw std::runtime_error("vision: hipBLASLt has no half-float plan "
+                                     "for the attention values");
+          lap(&t_val);
+        }
+      } else {
       hipLaunchKernelGGL(SplitHeadsKernel, launch1(pairs), block, 0, stream, q.p,
                          qh.p, static_cast<int>(n), heads, d_head, px, 1, freq_base);
       hipLaunchKernelGGL(SplitHeadsKernel, launch1(pairs), block, 0, stream, k.p,
                          kh.p, static_cast<int>(n), heads, d_head, px, 1, freq_base);
       hipLaunchKernelGGL(SplitHeadsKernel, launch1(pairs), block, 0, stream, v.p,
                          vh.p, static_cast<int>(n), heads, d_head, px, 0, freq_base);
-      const std::size_t head_span = n * static_cast<std::size_t>(d_head);
       for (std::size_t h0 = 0; h0 < static_cast<std::size_t>(heads); h0 += head_batch) {
         const int count = static_cast<int>(
             std::min<std::size_t>(head_batch, static_cast<std::size_t>(heads) - h0));
@@ -592,6 +721,8 @@ struct Encoder::Impl {
                       static_cast<long long>(head_span), count),
                   "values");
       }
+      }
+      lap(&t_attn);
       hipLaunchKernelGGL(MergeHeadsKernel, launch1(n * e), block, 0, stream, oh.p,
                          nx.p, static_cast<int>(n), heads, d_head);
       Gemm(l.out, nx.p, x16.p, tmp.p, n, e, e);
@@ -611,6 +742,7 @@ struct Encoder::Impl {
       hipLaunchKernelGGL(AddKernel, launch1(n * e), block, 0, stream, x.p, tmp.p,
                          n * e);
       Trace("layer_out-" + std::to_string(il), x.p, n * e);
+      lap(&t_ffn);
       ++il;
     }
 
@@ -644,6 +776,10 @@ struct Encoder::Impl {
                        projected.p, img_break.p, out_rows->data_, tx, ty,
                        static_cast<int>(p));
     VIS_HIP(hipStreamSynchronize(stream));
+    if (profile)
+      std::fprintf(stderr, "[nano vision profile] %zu patches: projections %.3f s, "
+                   "attention %.3f s (scores %.3f, softmax %.3f, values %.3f), out+ffn %.3f s\n",
+                   n, t_proj, t_attn + t_score + t_soft + t_val, t_score, t_soft, t_val, t_ffn);
     return result;
   }
 };

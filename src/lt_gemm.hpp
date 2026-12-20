@@ -26,7 +26,17 @@ public:
                              std::size_t batch_size, std::size_t m,
                              std::size_t k, hipStream_t stream);
 
+  /// Y[B, M] = alpha * X[B, K] * A[M, K]^T with both inputs IEEE half floats
+  /// and float sums (the encoder's attention products). False when hipBLASLt
+  /// has no supported plan.
+  [[nodiscard]] bool RunF16(const void* a_f16, const void* x_f16, float* y,
+                            std::size_t batch_size, std::size_t m,
+                            std::size_t k, float alpha, hipStream_t stream);
+
 private:
+  [[nodiscard]] bool Run(const void* a, const void* x, float* y,
+                         std::size_t batch_size, std::size_t m, std::size_t k,
+                         float alpha, int half, hipStream_t stream);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

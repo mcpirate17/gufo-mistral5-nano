@@ -22,6 +22,7 @@ struct Plan {
   std::size_t batch_size{0};
   std::size_t m{0};
   std::size_t k{0};
+  int half{0};  // inputs are IEEE half floats, not BF16
   hipblasLtMatmulDesc_t operation{nullptr};
   hipblasLtMatrixLayout_t a_layout{nullptr};
   hipblasLtMatrixLayout_t x_layout{nullptr};
@@ -64,8 +65,11 @@ struct Plan {
 
 [[nodiscard]] std::unique_ptr<Plan> CreatePlan(hipblasLtHandle_t handle,
                                                std::size_t batch_size,
-                                               std::size_t m, std::size_t k) {
+                                               std::size_t m, std::size_t k,
+                                               int half) {
+  const hipDataType in_type = half != 0 ? HIP_R_16F : HIP_R_16BF;
   auto plan = std::make_unique<Plan>();
+  plan->half = half;
   plan->batch_size = batch_size;
   plan->m = m;
   plan->k = k;
@@ -77,9 +81,9 @@ struct Plan {
           plan->operation, HIPBLASLT_MATMUL_DESC_TRANSA, &transpose,
           sizeof(transpose)) != HIPBLAS_STATUS_SUCCESS)
     return nullptr;
-  if (hipblasLtMatrixLayoutCreate(&plan->a_layout, HIP_R_16BF, k, m, k) !=
+  if (hipblasLtMatrixLayoutCreate(&plan->a_layout, in_type, k, m, k) !=
           HIPBLAS_STATUS_SUCCESS ||
-      hipblasLtMatrixLayoutCreate(&plan->x_layout, HIP_R_16BF, k, batch_size,
+      hipblasLtMatrixLayoutCreate(&plan->x_layout, in_type, k, batch_size,
                                   k) != HIPBLAS_STATUS_SUCCESS ||
       hipblasLtMatrixLayoutCreate(&plan->y_layout, HIP_R_32F, m, batch_size,
                                   m) != HIPBLAS_STATUS_SUCCESS)
@@ -142,22 +146,34 @@ LtGemm::~LtGemm() = default;
 bool LtGemm::RunBf16(const void* a_bf16, const void* x_bf16, float* y,
                      std::size_t batch_size, std::size_t m, std::size_t k,
                      hipStream_t stream) {
+  return Run(a_bf16, x_bf16, y, batch_size, m, k, 1.0F, 0, stream);
+}
+
+bool LtGemm::RunF16(const void* a_f16, const void* x_f16, float* y,
+                    std::size_t batch_size, std::size_t m, std::size_t k,
+                    float alpha, hipStream_t stream) {
+  return Run(a_f16, x_f16, y, batch_size, m, k, alpha, 1, stream);
+}
+
+bool LtGemm::Run(const void* a_bf16, const void* x_bf16, float* y,
+                 std::size_t batch_size, std::size_t m, std::size_t k,
+                 float alpha, int half, hipStream_t stream) {
   if (impl_->handle == nullptr || batch_size == 0 || m == 0 || k == 0)
     return false;
   auto it = std::ranges::find_if(impl_->plans, [&](const auto& plan) {
-    return plan->batch_size == batch_size && plan->m == m && plan->k == k;
+    return plan->batch_size == batch_size && plan->m == m && plan->k == k &&
+           plan->half == half;
   });
   Plan* plan = nullptr;
   if (it != impl_->plans.end()) {
     plan = it->get();
   } else {
-    auto created = CreatePlan(impl_->handle, batch_size, m, k);
+    auto created = CreatePlan(impl_->handle, batch_size, m, k, half);
     if (created == nullptr)
       return false;
     plan = created.get();
     impl_->plans.push_back(std::move(created));
   }
-  const float alpha = 1.0F;
   const float beta = 0.0F;
   return hipblasLtMatmul(impl_->handle, plan->operation, &alpha, a_bf16,
                          plan->a_layout, x_bf16, plan->x_layout, &beta, y,
